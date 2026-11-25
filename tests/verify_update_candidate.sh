@@ -18,6 +18,8 @@ PYTHONDONTWRITEBYTECODE=1 \
     python3 -m unittest discover -s tests -p 'test_monitor*.py'
 PYTHONDONTWRITEBYTECODE=1 \
     python3 -m unittest discover -s tests -p 'test_device_usage.py'
+PYTHONDONTWRITEBYTECODE=1 \
+    python3 -m unittest discover -s tests -p 'test_ci_lifecycle.py'
 bash tests/test_usage_install.sh
 bash tests/test_scheduler_core.sh
 bash tests/test_priority_queue.sh
