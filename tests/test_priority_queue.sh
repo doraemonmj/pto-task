@@ -117,7 +117,7 @@ ordered_basenames() {
 }
 
 grant() {
-    printf '%s %s %s\n' "$1" "$2" "$NOW" > "$PRIORITY_FILE"
+    printf '%s %s %s\n' "$1" "$2" "${3:-$PAST}" > "$PRIORITY_FILE"
 }
 
 OLD=task_20260101_000001_101
@@ -153,6 +153,30 @@ add_entry "$T2" dave 5000
 add_entry "$T3" bob 5
 grant bob "$FUTURE"
 assert_eq "$T2 $T3 $T1" "$(ordered_basenames)" "aged task joins the head bucket"
+
+# A granted task enters first, then an ordinary task ages in, then another
+# granted task arrives. The oldest submission must occupy the middle.
+reset_case
+make_task "$T1"
+make_task "$T2"
+make_task "$T3"
+add_entry "$T1" carol 1860
+add_entry "$T2" bob 600
+add_entry "$T3" bob 5
+grant bob "$FUTURE"
+assert_eq "$T2 $T1 $T3" "$(ordered_basenames)" "aging appends behind existing priority tasks"
+
+# A new grant admits existing tasks at grant time. Tasks that had already
+# aged in retain their earlier eligibility timestamp.
+reset_case
+make_task "$T1"
+make_task "$T2"
+make_task "$T3"
+add_entry "$T1" bob 1500
+add_entry "$T2" carol 2000
+add_entry "$T3" bob 2100
+grant bob "$FUTURE" "$((NOW - 60))"
+assert_eq "$T3 $T2 $T1" "$(ordered_basenames)" "late grant respects prior aging"
 
 # Aging disabled: the mechanism is off entirely, including grant evaluation,
 # so no file metadata is read at all.
@@ -243,7 +267,7 @@ make_task "$LATER"
 add_entry "$EARLIER" bob 10 900000001
 add_entry "$LATER" alice 10 900000001
 grant bob "$FUTURE"
-printf 'alice %s %s\n' "$FUTURE" "$NOW" >> "$PRIORITY_FILE"
+printf 'alice %s %s\n' "$FUTURE" "$PAST" >> "$PRIORITY_FILE"
 assert_eq "$LATER $EARLIER" "$(ordered_basenames)" "equal timestamps use task ID"
 
 # Check both total and partial stat failure through dispatch. The known task

@@ -1639,7 +1639,9 @@ wait_task() {
         exit "${exit_code:-1}"
     fi
 
-    echo "${C_DIM}等待任务执行: $task_id (Ctrl+C 终止任务)${C_RESET}" >&2
+    local submit_user
+    submit_user=$(stat -c %U -- "$PENDING_DIR/$task_id" 2>/dev/null) || submit_user=""
+    echo "${C_DIM}等待任务执行: $task_id${submit_user:+ [user=$submit_user]} (Ctrl+C 终止任务)${C_RESET}" >&2
     while [[ ! -f "$log_file" && ! -f "$DONE_DIR/$task_id" ]]; do
         if [[ ! -f "$PENDING_DIR/$task_id" && ! -f "$RUNNING_DIR/$task_id" &&
               ! -f "$DONE_DIR/$task_id" ]]; then
@@ -2231,8 +2233,9 @@ list_tasks() {
             [[ -f "$f" ]] || continue
             [[ "$f" == *.env ]] && continue
             has_any=true
-            local tid
+            local tid submit_user
             tid=$(basename "$f")
+            submit_user=$(stat -c %U -- "$f" 2>/dev/null) || continue
             local cmd
             cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
             local dev
@@ -2242,7 +2245,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_CYAN}%-38s${C_RESET} %4s  %s%s\n" "$tid" "$age" "$dev_tag" "$cmd"
+            printf "  ${C_CYAN}%-38s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "$submit_user" "$dev_tag" "$cmd"
         done
         echo ""
     fi
@@ -2253,9 +2256,11 @@ list_tasks() {
     if [[ -f "${running_files[0]}" ]]; then
         for f in "${running_files[@]}"; do
             [[ -f "$f" ]] || continue
+            [[ "$f" == *.env ]] && continue
             has_any=true
-            local tid
+            local tid submit_user
             tid=$(basename "$f")
+            submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" 2>/dev/null | cut -d= -f2-)
             local cmd
             cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
             local dev
@@ -2265,7 +2270,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_YELLOW}%-38s${C_RESET} %4s  %s%s\n" "$tid" "$age" "$dev_tag" "$cmd"
+            printf "  ${C_YELLOW}%-38s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
             if [[ -f "$STATE_DIR/usage/tasks/$tid.json" ]]; then
                 printf '    '
                 python3 -I "$SCRIPT_DIR/device_usage.py" read "$STATE_DIR" "$tid" || true
@@ -2289,15 +2294,15 @@ list_tasks() {
             exit_code=$(grep "^EXIT_CODE=" "$f" | cut -d= -f2-)
             local cmd
             cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
-            local submit_time finish_time
-            submit_time=$(grep "^SUBMIT_TIME=" "$f" | cut -d= -f2-)
+            local start_time finish_time
+            start_time=$(grep "^START_TIME=" "$f" | cut -d= -f2-)
             finish_time=$(grep "^FINISH_TIME=" "$f" | cut -d= -f2-)
-            local duration=""
-            if [[ -n "$submit_time" && -n "$finish_time" ]]; then
+            local duration="—"
+            if [[ -n "$start_time" && -n "$finish_time" ]]; then
                 local t0 t1
-                t0=$(date -d "$submit_time" +%s 2>/dev/null)
+                t0=$(date -d "$start_time" +%s 2>/dev/null)
                 t1=$(date -d "$finish_time" +%s 2>/dev/null)
-                if [[ -n "$t0" && -n "$t1" ]]; then
+                if [[ -n "$t0" && -n "$t1" ]] && (( t1 >= t0 )); then
                     local diff=$((t1 - t0))
                     if [[ $diff -lt 60 ]]; then
                         duration="${diff}s"

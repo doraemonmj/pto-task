@@ -515,12 +515,9 @@ scheduler_start_planned_task() {
 # unexpired grant or when it has waited PRIORITY_AGING_SECONDS. Both buckets
 # keep FIFO order.
 #
-# Aging is what bounds an ordinary user's wait. Submission order is queue order,
-# so an aged task re-enters the head bucket at its true FIFO position: a grant
-# can reorder only tasks younger than the threshold, and every ordinary task
-# reaches the head bucket after waiting at most the threshold (plus the backlog
-# older than it). ctime is the submission clock because a file owner can
-# backdate mtime with touch, while ctime only moves forward.
+# Order the priority queue by when each task became eligible. A grant takes
+# effect at the later of publication and grant time. Aging takes effect only
+# after the full wait. Publication ctime provides a submitter-independent clock.
 #
 # PRIORITY_AGING_SECONDS=0 disables the mechanism and restores plain FIFO.
 
@@ -528,8 +525,9 @@ SCHEDULER_ORDERED_TASKS=()
 SCHEDULER_PRIORITY_COUNT=0
 
 scheduler_order_pending_tasks() {
-    local file owner ctime rest record now threshold
-    local -a files=() head=() normal=()
+    local file owner ctime rest record now_ns threshold submitted_ns entry_ns grant_ns
+    local -a priority_records=()
+    local -a files=() normal=()
     local -A classified=()
 
     SCHEDULER_PRIORITY_COUNT=0
@@ -546,10 +544,9 @@ scheduler_order_pending_tasks() {
     fi
 
     priority_load_grants || return 1
-    printf -v now '%(%s)T' -1
+    now_ns=$(date +%s%N) || return 1
 
-    # Publication renames the pending file and sets its ctime. Sort the full
-    # timestamp numerically (including nanoseconds), then the pathname for ties.
+    # Publication renames the pending file and sets its ctime.
     # Batch stat inputs to stay below ARG_MAX even on a backed-up queue.
     while IFS= read -r -d '' record; do
         owner=${record%% *}
@@ -557,16 +554,26 @@ scheduler_order_pending_tasks() {
         ctime=${rest%% *}
         file=${rest#* }
         [[ -n "$owner" && "$ctime" =~ ^[0-9]+\.[0-9]{9}$ && -n "$file" ]] || continue
-        if [[ -n "${PRIORITY_GRANT_UNTIL[$owner]:-}" ]] ||
-           (( now - ${ctime%.*} >= threshold )); then
-            head+=("$file")
+        submitted_ns=${ctime/./}
+        entry_ns=""
+        if (( (now_ns - submitted_ns) / 1000000000 >= threshold )); then
+            entry_ns=$((submitted_ns + threshold * 1000000000))
+        fi
+        if [[ -n "${PRIORITY_GRANTED_AT[$owner]:-}" ]]; then
+            grant_ns=$((PRIORITY_GRANTED_AT[$owner] * 1000000000))
+            (( grant_ns < submitted_ns )) && grant_ns=$submitted_ns
+            if [[ -z "$entry_ns" ]] || (( grant_ns < entry_ns )); then
+                entry_ns=$grant_ns
+            fi
+        fi
+        if [[ -n "$entry_ns" ]]; then
+            priority_records+=("$entry_ns $submitted_ns $file")
             classified["$file"]=priority
         else
             classified["$file"]=normal
         fi
     done < <(printf '%s\0' "${files[@]}" |
-        LC_ALL=C xargs -0 -r stat --printf='%U %.9Z %n\0' -- 2>/dev/null |
-        LC_ALL=C sort -z -k2,2n -k3)
+        LC_ALL=C xargs -0 -r stat --printf='%U %.9Z %n\0' -- 2>/dev/null)
 
     # A cancellation can legitimately leave a stat record missing. Any live
     # task without metadata could be the priority head: retry the whole tick.
@@ -578,8 +585,20 @@ scheduler_order_pending_tasks() {
             *) log "defer dispatch: priority metadata unavailable for $file"; return 1 ;;
         esac
     done
-    SCHEDULER_PRIORITY_COUNT=${#head[@]}
-    SCHEDULER_ORDERED_TASKS=("${head[@]}" "${normal[@]}")
+    SCHEDULER_PRIORITY_COUNT=${#priority_records[@]}
+    if (( SCHEDULER_PRIORITY_COUNT )); then
+        # Tasks admitted by the same grant keep submission order, then task ID.
+        while IFS= read -r -d '' record; do
+            rest=${record#* }
+            SCHEDULER_ORDERED_TASKS+=("${rest#* }")
+        done < <(printf '%s\0' "${priority_records[@]}" | LC_ALL=C sort -z -k1,1n -k2,2n -k3)
+        if (( ${#SCHEDULER_ORDERED_TASKS[@]} != SCHEDULER_PRIORITY_COUNT )); then
+            SCHEDULER_ORDERED_TASKS=()
+            log "defer dispatch: incomplete priority ordering"
+            return 1
+        fi
+    fi
+    SCHEDULER_ORDERED_TASKS+=("${normal[@]}")
 }
 
 # Return a reason only for requests which cannot fit even with all cards free.

@@ -239,8 +239,10 @@ rather than a permanent one.
 
 Granted users' pending tasks and ordinary tasks that have waited
 `PRIORITY_AGING_SECONDS` (default 1800 seconds) share one strict FIFO queue.
-Each scheduling tick orders eligible tasks by the pending file’s nanosecond
-change timestamp, using the task ID to break ties. If metadata for a pending
+The queue orders tasks by when they became eligible. An ordinary task joins
+after its full wait. A granted task joins at submission or when its grant
+starts, whichever is later. When both qualify, the earlier entry time wins.
+Ties use submission time and then task ID. If metadata for a pending
 task cannot be read, dispatch retries on the next tick. When the priority head
 needs busy cards or a concurrency slot, all later starts wait, even jobs using
 a different pool or no devices. Running

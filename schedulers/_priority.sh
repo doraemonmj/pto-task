@@ -16,20 +16,26 @@ PRIORITY_GRANT_MAX_DAYS=14
 
 # The daemon sources this module inside load_scheduler(). Keep username keys
 # associative after that function returns.
-declare -gA PRIORITY_GRANT_UNTIL=()
+declare -gA PRIORITY_GRANT_UNTIL=() PRIORITY_GRANTED_AT=()
 
 # Populate PRIORITY_GRANT_UNTIL[user]=expiry_epoch with unexpired grants.
 priority_load_grants() {
-    local line user expiry now
+    local line user expiry granted now
     PRIORITY_GRANT_UNTIL=()
+    PRIORITY_GRANTED_AT=()
     [[ -n "${PRIORITY_FILE:-}" && -r "$PRIORITY_FILE" ]] || return 0
     printf -v now '%(%s)T' -1
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line#"${line%%[![:space:]]*}"}"
         [[ -n "$line" && "$line" != \#* ]] || continue
-        read -r user expiry _ <<< "$line"
+        read -r user expiry granted _ <<< "$line"
         [[ "$user" =~ ^[A-Za-z0-9._-]+$ && "$expiry" =~ ^[0-9]+$ ]] || continue
-        (( expiry > now )) && PRIORITY_GRANT_UNTIL["$user"]="$expiry"
+        (( expiry > now )) || continue
+        # Older ledgers without a start date grant priority from submission.
+        granted=${granted:-0}
+        [[ "$granted" =~ ^[0-9]+$ ]] && (( granted <= now )) || continue
+        PRIORITY_GRANT_UNTIL["$user"]="$expiry"
+        PRIORITY_GRANTED_AT["$user"]="$granted"
     done < "$PRIORITY_FILE"
     return 0
 }
