@@ -252,7 +252,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   --env VAR=VAL   传递指定值的环境变量
   --env-file FILE 从文件读取环境变量（支持 KEY=VAL / export KEY=VAL）
   --ptoas VERSION 从 PTOAS_BASE 选择版本；已有 PTOAS_ROOT 时以环境为准
-  --max-time N    任务最大执行时间(秒，默认 300，0=不限)
+  --max-time N    任务运行时限(秒，默认 300，0=由服务端决定)，本机硬上限见 --list
 
 示例:
   # 不占卡：编译、CPU 测试
@@ -2206,10 +2206,30 @@ priority_cmd() {
     esac
 }
 
+show_queue_config() {
+    local seconds="${MAX_TIME_HARD_CAP:-0}" policy="${SCHEDULER_MODE:-backfill}"
+    echo "${C_BOLD}=== 配置 ===${C_RESET}"
+    if [[ ! "$seconds" =~ ^[0-9]+$ ]]; then
+        echo '运行时长上限配置无效'
+    elif (( 10#$seconds == 0 )); then
+        echo '本机未设运行时长上限'
+    elif (( 10#$seconds % 60 == 0 )); then
+        printf '每个任务最多运行 %d 分钟\n' "$((10#$seconds / 60))"
+    else
+        printf '每个任务最多运行 %s 秒\n' "$seconds"
+    fi
+    case "$policy" in
+        backfill) policy="回填调度" ;;
+        pool_aware_reservation) policy="卡池预约调度" ;;
+    esac
+    printf '当前策略：%s\n\n' "$policy"
+}
+
 # 列出任务（增强版）
 list_tasks() {
     local has_any=false
 
+    show_queue_config
     show_device_occupancy
 
     # 维护模式横幅
