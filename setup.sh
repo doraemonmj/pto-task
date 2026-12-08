@@ -463,6 +463,7 @@ for scheduler_source in "$SCRIPT_DIR"/schedulers/*.sh; do
     esac
     install_app_file "$scheduler_source" "$SCHEDULER_APP_DIR/$(basename "$scheduler_source")" 644
 done
+install_app_file "$SCRIPT_DIR/scripts/live-reload.sh" "$APP_LIB_DIR/live-reload.sh" 644
 install_app_file "$SCRIPT_DIR/task-daemon.sh" "$APP_DIR/task-daemon" 755
 install_app_file "$SCRIPT_DIR/npu_lock.sh" "$APP_DIR/npu_lock.sh" 755
 install_app_file "$SCRIPT_DIR/scripts/repo-auto-update-deploy.sh" \

@@ -17,10 +17,12 @@ sudo bash setup.sh
 
 `deploy.sh` replaces the former manual `daemon-reload`, config initialization,
 service start, status, and `task-submit --list` sequence. It enables the daemon
-at boot and keeps `taskqueue.service` as an alias of `pto-task.service`. During
-an upgrade it restarts the daemon only when no task is running; otherwise it
-updates the files, leaves the running task untouched, and asks you to rerun the
-same command after the queue drains.
+at boot and keeps `taskqueue.service` as an alias of `pto-task.service`. A live-capable
+daemon loads the installed scheduler between dispatch cycles, keeping the same
+PID. Submissions stay open, pending tasks keep their age and order, and running
+tasks keep their processes and device locks. For the first migration from a
+legacy daemon, rerun the command once both pending and running queues are empty. A direct
+`systemctl restart pto-task` still terminates running jobs.
 
 The initial configuration is created automatically. Common host settings can
 be supplied without editing a file:
@@ -211,7 +213,9 @@ effective auto pool, current occupancy, and concurrency caps.
 Policy modules implement API version 2, declare a matching
 `SCHEDULER_MODULE_NAME`, and provide `scheduler_consider_task`. Optional hooks
 are `scheduler_validate_config`, `scheduler_begin_tick`,
-`scheduler_end_tick`, and `scheduler_task_started`. Safe lowercase identifiers
+`scheduler_end_tick`, and `scheduler_task_started`. A device wait is reported
+as `defer` with reason `device_in_use`, `no_free_device`, or
+`reservation_created` to allow same-tick priority backfill. Safe lowercase identifiers
 are resolved to root-managed `schedulers/<mode>.sh` files, so adding a policy
 does not require changing a daemon-side name list; `setup.sh` installs all
 repository scheduler files. The leading-underscore files (`_core.sh`,
@@ -238,14 +242,20 @@ expires; that is what keeps the permission a renewable, explicit decision
 rather than a permanent one.
 
 Granted users' pending tasks and ordinary tasks that have waited
-`PRIORITY_AGING_SECONDS` (default 1800 seconds) share one strict FIFO queue.
-Each scheduling tick orders eligible tasks by the pending file’s nanosecond
-change timestamp, using the task ID to break ties. If metadata for a pending
-task cannot be read, dispatch retries on the next tick. When the priority head
-needs busy cards or a concurrency slot, all later starts wait, even jobs using
-a different pool or no devices. Running
-jobs finish normally. Once the last priority task starts, ordinary dispatch
-resumes in the same tick under the configured policy.
+`PRIORITY_AGING_SECONDS` (default 1800 seconds) share one priority queue.
+The queue orders tasks by when they became eligible. An ordinary task joins
+after its full wait. A granted task joins at submission or when its grant
+starts, whichever is later. When both qualify, the earlier entry time wins.
+Ties use submission time and then task ID. If metadata for a pending
+task cannot be read, dispatch retries on the next tick. The scheduler tries priority heads in FIFO order. If it starts a head and the next
+head has to wait for devices, it can use the remaining cards for one pass over
+the rest of that tick's queue snapshot. Eligible jobs request at least one
+card and fewer cards than the waiting head. Priority jobs are considered before
+ordinary jobs, and pool reservations and admission limits still apply.
+Subsequent arrivals and device releases cause the scheduler to retry the head;
+they do not open another backfill pass while it waits. A long backfill job may
+therefore delay the head until it finishes. With no pending priority tasks,
+the configured ordinary scheduling policy applies immediately.
 
 The daemon rejects a priority request that exceeds its fixed device pool or
 group capacity and records the reason in the task log. A temporary reduction
@@ -300,7 +310,7 @@ USAGE_IDLE_GRACE=0
 USAGE_IDLE_SECONDS=60
 ```
 
-Deploy the updated code through the normal idle activation procedure. The daemon
+Deploy the updated code through the normal deployment procedure. The daemon
 reads sampling configuration on startup/reload, and new jobs use those settings.
 Sampling now runs **inside each device job after acquiring its locks**, only for
 allocated cards. CPU-only jobs never start a probe. Setup retires the old standalone
@@ -477,7 +487,7 @@ empty, free machine. No HTTP service or hardware probe is added.
 
 See the [monitor API and safe deployment instructions](docs/task-submit-monitor-api.md)
 and [JSON example](docs/task-submit-monitor.example.json). Activate through the
-existing guarded deployment process after running tasks finish; installing new
+existing guarded deployment process once the legacy queue drains; installing new
 files alone does not add monitoring to an already running older daemon.
 
 ## Source checkout mode
@@ -518,10 +528,10 @@ older installed commit additionally requires `allow_rollback: true`.
 The rollout timer checks daily at 03:37 `Asia/Shanghai` with up to 20 minutes
 of randomized delay. It fetches the exact target, verifies it as the
 unprivileged account configured in
-`config/repo-auto-update.env` (default `daemon`), takes the update reservation,
-and waits up to two hours for the pending and running queues to become empty.
-It then installs the selected revision and safely restarts an active daemon
-before accepting new submissions. Failed activation remains retryable; a daemon
+`config/repo-auto-update.env` (default `daemon`), pauses dispatch, and installs the target while
+jobs run and users can submit. If the active daemon or the target lacks live
+reload support, the updater blocks submissions and waits up to two hours for
+pending and running tasks to finish before activation. Failed activation remains retryable; a daemon
 that was intentionally inactive is not started. Local configuration, queue
 state, logs, and rollout state are preserved. Repository fetches use root by
 default; hosts that require a local egress proxy can set
@@ -539,7 +549,7 @@ Repository polling, manifest validation, ancestry checks, rollback control,
 locking, and sequence markers live in the reusable
 `modules/repo_auto_update/` package. `scripts/repo-auto-update-adapter.sh`
 contains the pto-task verification bridge; `repo-auto-update-deploy.sh` owns
-idle-only installation and activation.
+installation and scheduler activation.
 
 For a concise Chinese usage guide, see [GUIDE_ZH.md](GUIDE_ZH.md). Any assistant
 that can run commands can read the card-use operating rules straight from the

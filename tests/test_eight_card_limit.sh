@@ -4,6 +4,11 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_ROOT="$(mktemp -d)"
 DAEMON_PID=""
+# The daemon locates descendants by task ID across /proc. Concurrent test
+# instances must use distinct markers, just as real submissions do.
+first="task_20260101_000001_1$$"
+second="task_20260101_000002_2$$"
+small="task_20260101_000003_3$$"
 
 cleanup() {
     if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
@@ -75,7 +80,7 @@ TASK_EXECUTION_MODE=root
 AVAILABLE_DEVICES="0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
 EOF
 
-    cat > "$state/pending/task_20260101_000001_1" <<EOF
+    cat > "$state/pending/$first" <<EOF
 SUBMIT_USER=$(id -un)
 SUBMIT_TIME=2026-01-01T00:00:01+00:00
 WORK_DIR=$case_root
@@ -86,7 +91,7 @@ DEVICE_POOL=
 MAX_TIME=0
 INTERACTIVE=0
 EOF
-    cat > "$state/pending/task_20260101_000002_2" <<EOF
+    cat > "$state/pending/$second" <<EOF
 SUBMIT_USER=$(id -un)
 SUBMIT_TIME=2026-01-01T00:00:02+00:00
 WORK_DIR=$case_root
@@ -97,7 +102,7 @@ DEVICE_POOL=
 MAX_TIME=0
 INTERACTIVE=0
 EOF
-    cat > "$state/pending/task_20260101_000003_3" <<EOF
+    cat > "$state/pending/$small" <<EOF
 SUBMIT_USER=$(id -un)
 SUBMIT_TIME=2026-01-01T00:00:03+00:00
 WORK_DIR=$case_root
@@ -118,7 +123,7 @@ EOF
 
     wait_for_path "$small_started"
     [[ ! -e "$second_started" ]]
-    [[ -f "$state/pending/task_20260101_000002_2" ]]
+    [[ -f "$state/pending/$second" ]]
     if grep -Fq 'eight-card task(s) may run concurrently' "$logs/taskqueue.log"; then
         echo 'error: eight-card queue policy emitted repeated daemon log output' >&2
         return 1
@@ -156,7 +161,7 @@ MAX_TIME_HARD_CAP=0
 TASK_EXECUTION_MODE=root
 AVAILABLE_DEVICES="0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
 EOF
-    cat > "$state/pending/task_20260101_000001_1" <<EOF
+    cat > "$state/pending/$first" <<EOF
 SUBMIT_USER=$(id -un)
 SUBMIT_TIME=2026-01-01T00:00:01+00:00
 WORK_DIR=$case_root
@@ -167,7 +172,7 @@ DEVICE_POOL=
 MAX_TIME=0
 INTERACTIVE=0
 EOF
-    cat > "$state/pending/task_20260101_000002_2" <<EOF
+    cat > "$state/pending/$second" <<EOF
 SUBMIT_USER=$(id -un)
 SUBMIT_TIME=2026-01-01T00:00:02+00:00
 WORK_DIR=$case_root

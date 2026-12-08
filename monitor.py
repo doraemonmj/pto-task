@@ -282,6 +282,8 @@ def collect(context, device_root=Path('/dev')):
     if context['scheduler_failed']:
         scheduler.update(dispatching=False, reason='scheduler_tick_failed')
         reasons.add('scheduler_tick_failed')
+    elif context.get('dispatch_paused') and not maintenance:
+        scheduler.update(dispatching=False, reason='scheduler_upgrade')
     return dict(schema_version=SCHEMA, producer={'name': 'pto-task', 'version': context['version']},
                 boot_id=context['boot_id'], snapshot_seq=context['seq'], observed_at=utc(now),
                 observed_monotonic_ns=observed_ns, age_ms=0, status='partial' if reasons else 'ok',
@@ -459,12 +461,12 @@ def main():
     if sys.argv[1:2] == ['publish']:
         context = json.loads(sys.argv[2])
         keys = ('state_dir', 'version', 'seq', 'mode', 'max_concurrent', 'pool', 'groups',
-                'reservation_task', 'reservation_devices', 'maintenance', 'scheduler_failed')
+                'reservation_task', 'reservation_devices', 'maintenance', 'scheduler_failed', 'dispatch_paused')
         context.update(zip(keys, sys.argv[3:]))
         for key in ('seq', 'max_concurrent'):
             context[key] = int(context[key])
-        for key in ('maintenance', 'scheduler_failed'):
-            context[key] = context[key] == '1'
+        for key in ('maintenance', 'scheduler_failed', 'dispatch_paused'):
+            context[key] = context.get(key) == '1'
         app = Path(__file__).resolve().parent
         output = public_path(app) if app.name == 'app' else Path(context['state_dir']) / 'monitor.json'
         publish(context, output)

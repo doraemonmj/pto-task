@@ -44,7 +44,7 @@ unset PTOAS_BASE
 PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
-unset DEVICE_GROUPS
+unset DEVICE_GROUPS PRIORITY_AGING_SECONDS
 if [ -f "$CONF_FILE" ]; then
     source "$CONF_FILE"
 fi
@@ -1558,6 +1558,19 @@ show_log() {
     fi
 }
 
+# Return 2 if this task is no longer pending, 1 for a removal error.
+remove_pending_task() (
+    local task_id=$1
+    [[ -f "$PENDING_DIR/$task_id" ]] || return 2
+    { exec 9<"$PENDING_DIR/$task_id"; } 2>/dev/null || return 2
+    flock -x 9 || return 1
+    [[ -f "$PENDING_DIR/$task_id" ]] || return 2
+    rm -f "$PENDING_DIR/$task_id" || return 1
+    # Older daemons do not take this lock. Preserve their claimed snapshot.
+    [[ ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]] || return 2
+    rm -f "$PENDING_DIR/${task_id}.env"
+)
+
 # 等待任务完成，输出日志
 wait_task() {
     local task_id="$1"
@@ -1575,10 +1588,7 @@ wait_task() {
     _wait_cleanup() {
         [[ -n "$stdin_fwd_pid" ]] && kill "$stdin_fwd_pid" 2>/dev/null && wait "$stdin_fwd_pid" 2>/dev/null
         [[ -n "$tail_pid" ]] && kill "$tail_pid" 2>/dev/null && wait "$tail_pid" 2>/dev/null
-        if [[ -f "$PENDING_DIR/$task_id" ]]; then
-            # 连同环境快照一并删除：pending/ 是 1777，.env 是提交时的完整 env，
-            # 只删任务文件会把它永久遗留在世界可读的目录里。
-            rm -f "$PENDING_DIR/$task_id" "$PENDING_DIR/${task_id}.env"
+        if remove_pending_task "$task_id"; then
             echo ""
             echo "${C_GREEN}已取消排队中的任务: $task_id${C_RESET}" >&2
         elif [[ -f "$RUNNING_DIR/$task_id" ]]; then
@@ -1611,18 +1621,12 @@ wait_task() {
     # daemon 可能在检查截止时间与删除 pending 文件之间完成认领；这种情况下
     # 继续等待执行结果，不把运行中的任务误报为排队超时。
     _wait_queue_timeout() {
-        if [[ -f "$RUNNING_DIR/$task_id" || -f "$DONE_DIR/$task_id" ]]; then
-            return 0
-        fi
-        if ! rm -f "$PENDING_DIR/$task_id"; then
+        if ! remove_pending_task "$task_id"; then
+            if [[ -f "$RUNNING_DIR/$task_id" || -f "$DONE_DIR/$task_id" ]]; then return 0; fi
             echo "${C_RED}错误: 排队超时，但无法取消任务: $task_id${C_RESET}" >&2
             trap - INT TERM HUP
             exit 1
         fi
-        if [[ -f "$RUNNING_DIR/$task_id" || -f "$DONE_DIR/$task_id" ]]; then
-            return 0
-        fi
-        rm -f "$PENDING_DIR/${task_id}.env"
         echo "${C_RED}错误: 排队等待超时 (${TIMEOUT}s)${C_RESET}" >&2
         echo "${C_YELLOW}已取消仍在排队的任务: $task_id（超时前未分配到设备）${C_RESET}" >&2
         trap - INT TERM HUP
@@ -1639,7 +1643,9 @@ wait_task() {
         exit "${exit_code:-1}"
     fi
 
-    echo "${C_DIM}等待任务执行: $task_id (Ctrl+C 终止任务)${C_RESET}" >&2
+    local submit_user
+    submit_user=$(stat -c %U -- "$PENDING_DIR/$task_id" 2>/dev/null) || submit_user=""
+    echo "${C_DIM}等待任务执行: $task_id${submit_user:+ [user=$submit_user]} (Ctrl+C 终止任务)${C_RESET}" >&2
     while [[ ! -f "$log_file" && ! -f "$DONE_DIR/$task_id" ]]; do
         if [[ ! -f "$PENDING_DIR/$task_id" && ! -f "$RUNNING_DIR/$task_id" &&
               ! -f "$DONE_DIR/$task_id" ]]; then
@@ -1713,9 +1719,10 @@ wait_task() {
 cancel_task() {
     local task_id="$1"
     validate_task_id "$task_id"
-    if [[ -f "$PENDING_DIR/$task_id" ]]; then
-        rm -f "$PENDING_DIR/$task_id" "$PENDING_DIR/${task_id}.env"
+    if remove_pending_task "$task_id"; then
         echo "${C_GREEN}已取消: $task_id${C_RESET}"
+    elif [[ -f "$PENDING_DIR/$task_id" ]]; then
+        return 1
     elif [[ -f "$RUNNING_DIR/$task_id" ]]; then
         echo "${C_YELLOW}任务正在执行中，使用 --kill 终止${C_RESET}" >&2
         exit 1
@@ -1763,8 +1770,7 @@ kill_task() {
         return 0
     fi
 
-    if [[ -f "$PENDING_DIR/$task_id" ]]; then
-        rm -f "$PENDING_DIR/$task_id" "$PENDING_DIR/${task_id}.env"
+    if remove_pending_task "$task_id"; then
         echo "${C_GREEN}已取消 (pending): $task_id${C_RESET}"
         return 0
     fi
@@ -1800,7 +1806,9 @@ clean_tasks() {
             [[ "$task_id" == *.env ]] && continue
             # 用 -mmin 精确按 N*24h 判定；-mtime +N 会因整日取整而实际保留约 N+1 天
             if [[ $(find "$f" -mmin +"$((CLEAN_DAYS * 1440))" 2>/dev/null) ]]; then
-                if [[ "$dir" == "$DONE_DIR" ]] && ! python3 -I "$SCRIPT_DIR/usage_monitor.py" archive --state-dir "$STATE_DIR" --record "$f"; then
+                if [[ "$dir" == "$PENDING_DIR" ]]; then
+                    remove_pending_task "$task_id" || continue
+                elif ! python3 -I "$SCRIPT_DIR/usage_monitor.py" archive --state-dir "$STATE_DIR" --record "$f"; then
                     echo "保留未成功归档的任务: $task_id" >&2
                     continue
                 fi
@@ -1845,7 +1853,18 @@ check_maintenance() {
 #
 # 写入/清除后通过 SIGHUP 通知 daemon 重新加载到内存，
 # 运行时零开销（daemon 不会每次分配设备都读文件）。
-notify_daemon_reload() {
+notify_daemon_reload() (
+    # The installer owns this lock exclusively across exec and initialization.
+    # Acquire it before reading the PID and sending HUP, whose disposition
+    # resets across exec. Legacy installations have no dispatch lock.
+    local lock="$RUNNING_DIR/.dispatch-lock.env" notify_fd
+    if [[ -e "$lock" ]]; then
+        exec {notify_fd}<"$lock" && flock -s "$notify_fd" || return 1
+        if [[ -e "$RUNNING_DIR/.activation-lock.env" ]]; then
+            local startup_fd
+            exec {startup_fd}<"$RUNNING_DIR/.activation-lock.env" && flock -s "$startup_fd" || return 1
+        fi
+    fi
     local pid_file="$STATE_DIR/task-daemon.pid"
     if [[ -f "$pid_file" ]]; then
         local pid
@@ -1855,7 +1874,7 @@ notify_daemon_reload() {
         fi
     fi
     return 1
-}
+)
 
 devices_cmd() {
     local devices_file="$STATE_DIR/available_devices"
@@ -2224,15 +2243,28 @@ list_tasks() {
     show_priority_banner
 
     # Pending
-    local pending_files=("$PENDING_DIR"/task_*)
+    local pending_files=() priority_count=0 index f priority_tag
+    local PRIORITY_AGING_SECONDS="${PRIORITY_AGING_SECONDS:-1800}"
     echo "${C_BOLD}=== Pending ===${C_RESET}"
-    if [[ -f "${pending_files[0]}" ]]; then
-        for f in "${pending_files[@]}"; do
-            [[ -f "$f" ]] || continue
-            [[ "$f" == *.env ]] && continue
+    if declare -F scheduler_order_pending_tasks >/dev/null && scheduler_order_pending_tasks :; then
+        pending_files=("${SCHEDULER_ORDERED_TASKS[@]}")
+        priority_count=$SCHEDULER_PRIORITY_COUNT
+    else
+        pending_files=("$PENDING_DIR"/task_*)
+        echo "  优先队列顺序暂不可用"
+    fi
+    if (( ${#pending_files[@]} )); then
+        for index in "${!pending_files[@]}"; do
+            f=${pending_files[index]}
+            [[ -f "$f" && "$f" != *.env ]] || continue
+            priority_tag=""
+            if (( index < priority_count )); then
+                priority_tag="[优先 #$((index + 1))] "
+            fi
             has_any=true
-            local tid
+            local tid submit_user
             tid=$(basename "$f")
+            submit_user=$(stat -c %U -- "$f" 2>/dev/null) || continue
             local cmd
             cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
             local dev
@@ -2242,7 +2274,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_CYAN}%-38s${C_RESET} %4s  %s%s\n" "$tid" "$age" "$dev_tag" "$cmd"
+            printf "  ${C_CYAN}%-38s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
         done
         echo ""
     fi
@@ -2253,9 +2285,11 @@ list_tasks() {
     if [[ -f "${running_files[0]}" ]]; then
         for f in "${running_files[@]}"; do
             [[ -f "$f" ]] || continue
+            [[ "$f" == *.env ]] && continue
             has_any=true
-            local tid
+            local tid submit_user
             tid=$(basename "$f")
+            submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" 2>/dev/null | cut -d= -f2-)
             local cmd
             cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
             local dev
@@ -2265,7 +2299,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_YELLOW}%-38s${C_RESET} %4s  %s%s\n" "$tid" "$age" "$dev_tag" "$cmd"
+            printf "  ${C_YELLOW}%-38s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
             if [[ -f "$STATE_DIR/usage/tasks/$tid.json" ]]; then
                 printf '    '
                 python3 -I "$SCRIPT_DIR/device_usage.py" read "$STATE_DIR" "$tid" || true
@@ -2289,15 +2323,15 @@ list_tasks() {
             exit_code=$(grep "^EXIT_CODE=" "$f" | cut -d= -f2-)
             local cmd
             cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
-            local submit_time finish_time
-            submit_time=$(grep "^SUBMIT_TIME=" "$f" | cut -d= -f2-)
+            local start_time finish_time
+            start_time=$(grep "^START_TIME=" "$f" | cut -d= -f2-)
             finish_time=$(grep "^FINISH_TIME=" "$f" | cut -d= -f2-)
-            local duration=""
-            if [[ -n "$submit_time" && -n "$finish_time" ]]; then
+            local duration="—"
+            if [[ -n "$start_time" && -n "$finish_time" ]]; then
                 local t0 t1
-                t0=$(date -d "$submit_time" +%s 2>/dev/null)
+                t0=$(date -d "$start_time" +%s 2>/dev/null)
                 t1=$(date -d "$finish_time" +%s 2>/dev/null)
-                if [[ -n "$t0" && -n "$t1" ]]; then
+                if [[ -n "$t0" && -n "$t1" ]] && (( t1 >= t0 )); then
                     local diff=$((t1 - t0))
                     if [[ $diff -lt 60 ]]; then
                         duration="${diff}s"

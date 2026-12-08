@@ -53,7 +53,7 @@ grep -Eq '^[[:space:]]*SCHEDULER_MODULE_API_VERSION=2$' "$INSTALL_ROOT/app/sched
 grep -Eq '^[[:space:]]*SCHEDULER_MODULE_API_VERSION=2$' "$INSTALL_ROOT/app/schedulers/pool_aware_reservation.sh"
 [[ -x "$INSTALL_ROOT/app/pto-task-stats" && -x "$INSTALL_ROOT/app/pto-task-usage-sampler" ]]
 [[ -f "$INSTALL_ROOT/app/pto-task.service" && -f "$INSTALL_ROOT/app/pto-task-clean.cron" ]]
-grep -Fqx "ExecStart=$INSTALL_ROOT/app/task-daemon" "$INSTALL_ROOT/app/pto-task.service"
+grep -Fqx "ExecStart=$INSTALL_ROOT/app/task-daemon --live-reload-v3" "$INSTALL_ROOT/app/pto-task.service"
 grep -Fqx "RequiresMountsFor=$INSTALL_ROOT/app" "$INSTALL_ROOT/app/pto-task.service"
 # setup.sh manages the taskqueue.service alias explicitly during upgrades.
 # Spelled out rather than `! grep -q ...` because set -e is specified to ignore

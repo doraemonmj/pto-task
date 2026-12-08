@@ -104,6 +104,17 @@ exit 0
 EOF
 chmod 755 "$FAKE_BIN"/*
 
+# Busy is retryable, even when the candidate passed verification.
+cp "$CONFIG_DIR/taskqueue.conf" "$TEST_ROOT/original.conf"
+echo 'AUTO_UPDATE_IDLE_WAIT_SECONDS=0' >> "$CONFIG_DIR/taskqueue.conf"
+touch "$STATE_DIR/pending/task_busy"
+rc=0
+RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
+    /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy" || rc=$?
+[[ $rc == 75 && ! -e "$TEST_ROOT/install-call" ]]
+rm "$STATE_DIR/pending/task_busy"
+mv "$TEST_ROOT/original.conf" "$CONFIG_DIR/taskqueue.conf"
+
 config_before="$(sha256sum "$CONFIG_DIR/taskqueue.conf")"
 RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
     /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy"
