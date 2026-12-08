@@ -3,6 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/scripts/live-reload.sh"
 TOOLS_ROOT="/home/pypto-tools"
 BIN_DIR="/usr/local/bin"
 
@@ -24,6 +25,7 @@ maintenance_file=""
 deployment_set_maintenance=false
 upgrade_guard_active=false
 reservation_fd=""
+live_pid=""
 
 cleanup() {
     if [[ "$deployment_set_maintenance" == true && -n "$maintenance_file" ]]; then
@@ -35,12 +37,6 @@ trap cleanup EXIT
 start_upgrade_guard() {
     local reservation_lock
     state_dir="$1"
-    maintenance_file="$state_dir/maintenance"
-    if [[ ! -e "$maintenance_file" ]]; then
-        printf '%s\n' 'deploying pto-task update' > "$maintenance_file"
-        deployment_set_maintenance=true
-    fi
-
     reservation_lock="$state_dir/locks/update-reservation.lock"
     if [[ -L "$reservation_lock" || ! -f "$reservation_lock" ||
           "$(stat -c %h "$reservation_lock" 2>/dev/null || true)" != 1 ]]; then
@@ -48,9 +44,32 @@ start_upgrade_guard() {
         exit 1
     fi
     exec {reservation_fd}>>"$reservation_lock"
+    if live_pid=$(live_scheduler_pid); then
+        # Compatible upgrades coexist with submitting clients. The second
+        # lock serializes installers and waits for any in-flight dispatch.
+        flock -s -w 60 "$reservation_fd"
+        exec {dispatch_fd}<"$state_dir/running/.dispatch-lock.env"
+        flock -x -w 60 "$dispatch_fd"
+        lock_scheduler_install "$state_dir/running"
+        upgrade_guard_active=true
+        return
+    fi
     if ! flock -x -w 60 "$reservation_fd"; then
         echo 'error: could not take the update reservation lock; another update may be running' >&2
         exit 1
+    fi
+    # No new submissions can arrive. Inspect pending FIRST: a legacy daemon
+    # already inside a tick can still rename a pending task into running.
+    local queued
+    queued=$(find "$state_dir/pending" "$state_dir/running" -maxdepth 1 -type f ! -name '*.env' -print -quit) || exit 1
+    if [[ -n "$queued" ]]; then
+        echo 'Legacy scheduler is busy. Retry deployment after pending and running tasks finish.' >&2
+        exit 3
+    fi
+    maintenance_file="$state_dir/maintenance"
+    if [[ ! -e "$maintenance_file" ]]; then
+        printf '%s\n' 'deploying pto-task update' > "$maintenance_file"
+        deployment_set_maintenance=true
     fi
     upgrade_guard_active=true
 }
@@ -67,9 +86,8 @@ if systemctl is-active --quiet pto-task.service || systemctl is-active --quiet t
     daemon_was_active=true
 fi
 
-# On a normal update, block submissions and concurrent automatic updates before
-# replacing any application files. A legacy active install may not have the new
-# config yet; that case takes the same guard immediately after migration setup.
+# Pause dispatch before replacing files. Legacy daemons also require blocking
+# submissions. Installations without a config take their guard after migration.
 if [[ "$daemon_was_active" == true && -f "$CONFIG_FILE" ]]; then
     state_dir="$(bash -c 'source "$1"; printf "%s" "${STATE_DIR:-${BASE_DIR:-}}"' _ "$CONFIG_FILE")"
     [[ -n "$state_dir" ]] || state_dir="${TOOLS_ROOT%/}/pto-task/state"
@@ -86,20 +104,15 @@ fi
 
 systemctl enable pto-task.service
 
-# The daemon's TERM handler kills its children, so an upgrade restart is only
-# safe after maintenance mode has stopped new submissions and running/ is empty.
-if [[ "$daemon_was_active" == true ]]; then
-    if [[ "$upgrade_guard_active" == false ]]; then
-        state_dir="$(bash -c 'source "$1"; printf "%s" "${STATE_DIR:-${BASE_DIR:-}}"' _ "$CONFIG_FILE")"
-        [[ -n "$state_dir" ]] || state_dir="${TOOLS_ROOT%/}/pto-task/state"
-        start_upgrade_guard "$state_dir"
-    fi
-    running_task="$(find "$state_dir/running" -maxdepth 1 -type f ! -name '*.env' -print -quit 2>/dev/null || true)"
-    if [[ -n "$running_task" ]]; then
-        echo 'Application files were updated, but the daemon was not restarted because a task is running.' >&2
-        echo 'Run sudo bash deploy.sh again after running tasks finish.' >&2
-        exit 3
-    fi
+if [[ "$daemon_was_active" == true && "$upgrade_guard_active" == false ]]; then
+    state_dir="$(bash -c 'source "$1"; printf "%s" "${STATE_DIR:-${BASE_DIR:-}}"' _ "$CONFIG_FILE")"
+    [[ -n "$state_dir" ]] || state_dir="${TOOLS_ROOT%/}/pto-task/state"
+    start_upgrade_guard "$state_dir"
+fi
+
+if [[ -n "$live_pid" ]]; then
+    reload_installed_scheduler "$state_dir/running" "$live_pid"
+elif [[ "$daemon_was_active" == true ]]; then
     echo 'Restarting pto-task.service to activate the updated daemon...'
     # On the first migration the active process may still belong to the old
     # canonical taskqueue.service unit loaded before its alias was installed.

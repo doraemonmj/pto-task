@@ -32,7 +32,9 @@ The adopting tool supplies:
 Copy `updater.sh`, `manifest.py`, and the two systemd templates together. A
 managed server may keep the timer enabled while the manifest has no target;
 this polls normally without selecting or deploying a revision. The tool-specific
-apply adapter owns safe installation and activation behavior.
+apply adapter owns safe installation and activation behavior. An apply exit code of
+75 defers the deployment until the next poll and preserves the installed revision
+and sequence.
 
 An enabled manifest may leave `target` empty with `sequence:0`. This is the
 armed-but-idle state: polling remains healthy and deployment is permitted, but

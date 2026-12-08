@@ -43,6 +43,9 @@ log() {
 read_field() {
     local wanted="$1" file="$2" key value
     [[ -f "$file" ]] || return 1
+    if [[ "$wanted" == DEVICE && "${file##*/}" == task_tail_* ]]; then
+        printf '%s\n' "$file" >> "$TEST_ROOT/tail-device-reads"
+    fi
     while IFS='=' read -r key value; do
         if [[ "$key" == "$wanted" ]]; then
             printf '%s' "$value"
@@ -102,6 +105,7 @@ reset_case() {
     : > "$PRIORITY_STAT_FIXTURE"
     rm -f "$PRIORITY_STAT_CALLS"
     : > "$PRIORITY_FILE"
+    CURRENT_JOBS=0
     PRIORITY_AGING_SECONDS=1800
     SCHEDULER_ORDERED_TASKS=()
     unset PRIORITY_STAT_FAIL PRIORITY_CANCEL_DURING_STAT
@@ -117,7 +121,7 @@ ordered_basenames() {
 }
 
 grant() {
-    printf '%s %s %s\n' "$1" "$2" "$NOW" > "$PRIORITY_FILE"
+    printf '%s %s %s\n' "$1" "$2" "${3:-$PAST}" > "$PRIORITY_FILE"
 }
 
 OLD=task_20260101_000001_101
@@ -153,6 +157,52 @@ add_entry "$T2" dave 5000
 add_entry "$T3" bob 5
 grant bob "$FUTURE"
 assert_eq "$T2 $T3 $T1" "$(ordered_basenames)" "aged task joins the head bucket"
+
+# Exercise the actual CLI with the same ledger and stat records as dispatch.
+list_conf="$TEST_ROOT/taskqueue.conf"
+printf 'STATE_DIR="%s"\n' "$TEST_ROOT" > "$list_conf"
+ln -s "$PRIORITY_FILE" "$TEST_ROOT/taskqueue-priority.conf"
+list_pending_rows() {
+    TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list |
+        awk '/=== Pending ===/{pending=1;next} /=== Running ===/{pending=0}
+             pending && $1 ~ /^task_/ {
+                 rank = match($0, /\[优先 #[0-9]+\]/) ? substr($0, RSTART, RLENGTH) : "-"
+                 print $1, rank
+             }'
+}
+assert_eq "$(printf '%s\n' "$T2 [优先 #1]" "$T3 [优先 #2]" "$T1 -")" \
+    "$(list_pending_rows)" "list ranks aged and granted tasks in dispatch order"
+printf 'PRIORITY_AGING_SECONDS=0\n' >> "$list_conf"
+assert_eq "$(printf '%s\n' "$T1 -" "$T2 -" "$T3 -")" \
+    "$(list_pending_rows)" "list honors disabled priority"
+sed -i '/^PRIORITY_AGING_SECONDS=/d' "$list_conf"
+failed_list=$(PRIORITY_STAT_FAIL=1 TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list)
+[[ "$failed_list" == *优先队列顺序暂不可用* && "$failed_list" == *"$T2"* && "$failed_list" != *'[优先 #'* ]] ||
+    fail "unavailable ordering must preserve task visibility without guessing ranks"
+
+# A granted task enters first, then an ordinary task ages in, then another
+# granted task arrives. The oldest submission must occupy the middle.
+reset_case
+make_task "$T1"
+make_task "$T2"
+make_task "$T3"
+add_entry "$T1" carol 1860
+add_entry "$T2" bob 600
+add_entry "$T3" bob 5
+grant bob "$FUTURE"
+assert_eq "$T2 $T1 $T3" "$(ordered_basenames)" "aging appends behind existing priority tasks"
+
+# A new grant admits existing tasks at grant time. Tasks that had already
+# aged in retain their earlier eligibility timestamp.
+reset_case
+make_task "$T1"
+make_task "$T2"
+make_task "$T3"
+add_entry "$T1" bob 1500
+add_entry "$T2" carol 2000
+add_entry "$T3" bob 2100
+grant bob "$FUTURE" "$((NOW - 60))"
+assert_eq "$T3 $T2 $T1" "$(ordered_basenames)" "late grant respects prior aging"
 
 # Aging disabled: the mechanism is off entirely, including grant evaluation,
 # so no file metadata is read at all.
@@ -217,6 +267,7 @@ start_pending_task() {
     rm "$1"
     STARTED+="${STARTED:+ }$2"
     BUSY_DEVICES+=",${3}"
+    CURRENT_JOBS=$((CURRENT_JOBS + 1))
 }
 
 # The older, larger priority task has the lexically later ID. One nanosecond
@@ -243,7 +294,7 @@ make_task "$LATER"
 add_entry "$EARLIER" bob 10 900000001
 add_entry "$LATER" alice 10 900000001
 grant bob "$FUTURE"
-printf 'alice %s %s\n' "$FUTURE" "$NOW" >> "$PRIORITY_FILE"
+printf 'alice %s %s\n' "$FUTURE" "$PAST" >> "$PRIORITY_FILE"
 assert_eq "$LATER $EARLIER" "$(ordered_basenames)" "equal timestamps use task ID"
 
 # Check both total and partial stat failure through dispatch. The known task
@@ -339,6 +390,256 @@ assert_eq "" "$STARTED" "active grant blocks ordinary backfill"
 grant bob "$PAST"
 scheduler_schedule_tick
 assert_eq "$T2" "$STARTED" "expired grant restores ordinary backfill"
+
+# One start-triggered pass over the original snapshot. Use real grant/aging
+# metadata and the shipped policies. Give each case independent host state.
+add_job() {
+    local id=$1 request=$2 owner=$3 age=$4 pool=${5:-}
+    printf 'DEVICE=%s\nDEVICE_POOL=%s\n' "$request" "$pool" > "$PENDING_DIR/$id"
+    add_entry "$id" "$owner" "$age"
+}
+
+(
+    AVAILABLE_DEVICES=0,1,2,3,4,5,6,7
+    MAX_CONCURRENT=8
+    nodes="$TEST_ROOT/device-nodes"
+    mkdir "$nodes"
+    touch "$nodes"/davinci{0..7} "$nodes/davinci0_aux"
+    next_case() {
+        reset_case
+        STARTED=""
+        BUSY_DEVICES=""
+        grant bob "$FUTURE"
+    }
+
+    next_case
+    add_job task_A auto:4 bob 500
+    add_job task_B auto:8 alice 2200  # aged into priority 400 seconds ago
+    add_job task_C 0,1 bob 300         # overlaps A
+    add_job task_D auto:2 bob 200
+    add_job task_E auto:2 alice 50
+    add_job task_F none alice 30
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_D task_E" "$STARTED" "single pass fills all four spare cards in priority order"
+    add_job task_G auto alice 1
+    BUSY_DEVICES=0,1,2,3
+    CURRENT_JOBS=1
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_D task_E" "$STARTED" "completion and a later submission cannot reopen the pass"
+    BUSY_DEVICES=""
+    CURRENT_JOBS=0
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_D task_E task_B" "$STARTED" "waiting eight-card task starts when all cards return"
+
+    next_case
+    add_job task_A 0 bob 500
+    add_job task_B 1 bob 400
+    add_job task_C 0,1 bob 300
+    add_job task_D 2,3 bob 200
+    add_job task_E 4,5,6 alice 100
+    add_job task_F none alice 90
+    add_job task_G 7 alice 80
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_B task_G" "$STARTED" "runnable heads go first; fixed blocked head only admits smaller device jobs"
+
+    next_case
+    MAX_CONCURRENT=2
+    add_job task_A 0,1,2,3 bob 400
+    add_job task_B auto:8 bob 300
+    add_job task_C 4 bob 200
+    add_job task_D 5 alice 100
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_C" "$STARTED" "backfill stops at the concurrency limit"
+    MAX_CONCURRENT=8
+
+    next_case
+    MAX_CONCURRENT_8_CARD_TASKS=1
+    RUNNING_8_CARD_TASKS=1
+    add_job task_A 0 bob 300
+    add_job task_B auto:8 bob 200
+    add_job task_C 7 alice 100
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A" "$STARTED" "eight-card admission cap does not open backfill"
+    MAX_CONCURRENT_8_CARD_TASKS=0
+    RUNNING_8_CARD_TASKS=0
+
+    next_case
+    add_job task_A auto:3 bob 300 0,1  # structurally impossible head is rejected
+    add_job task_B 0,1 bob 200
+    add_job task_C 7 alice 100
+    RUNNING_DIR="$TEST_ROOT/rejected"
+    mkdir -p "$RUNNING_DIR"
+    parse_task_file() { :; }
+    write_reject() { :; }
+    BUSY_DEVICES=0
+    scheduler_schedule_tick "$nodes"
+    assert_eq "" "$STARTED" "rejecting a head does not open backfill"
+    [[ -e "$RUNNING_DIR/task_A" ]] || fail "invalid head was not claimed for rejection"
+
+    next_case
+    add_job task_A auto:8 alice 100
+    add_job task_B auto:2 alice 50
+    BUSY_DEVICES=0
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_B" "$STARTED" "ordinary-only queue still backfills without a priority start"
+
+    (
+        next_case
+        add_job task_A 0 bob 300
+        add_job task_B 0,1 bob 200
+        scheduler_task_started() {
+            if [[ "$1" == task_A ]]; then add_job task_C 2 alice 100; fi
+        }
+        scheduler_schedule_tick "$nodes"
+        scheduler_schedule_tick "$nodes"
+        assert_eq "task_A" "$STARTED" "an arrival during the triggering tick misses its snapshot"
+    )
+
+    (
+        next_case
+        add_job task_A 0 bob 300
+        add_job task_B 1,2 bob 200
+        add_job task_C 3 alice 100
+        start_pending_task() {
+            if [[ "$2" == task_B ]]; then return 1; fi
+            rm "$1"
+            STARTED+="${STARTED:+ }$2"
+            BUSY_DEVICES+=",$3"
+        }
+        scheduler_schedule_tick "$nodes"
+        assert_eq "task_A" "$STARTED" "a failed claim of the next head is not a device wait"
+    )
+
+    (
+        next_case
+        add_job task_A 0 bob 500
+        add_job task_B 0,1 bob 400
+        add_job task_C 0,3 bob 300
+        add_job task_D 2 alice 200
+        add_job task_E 3,4 alice 100
+        scheduler_task_started() {
+            if [[ "$1" == task_D ]]; then rm "$PENDING_DIR/task_B"; fi
+        }
+        scheduler_schedule_tick "$nodes"
+        assert_eq "task_A task_D" "$STARTED" "cancelling the barrier ends this pass before a later job can jump the new head"
+        scheduler_schedule_tick "$nodes"
+        assert_eq "task_A task_D" "$STARTED" "new head keeps the later job pending while its card is occupied"
+        BUSY_DEVICES=2
+        CURRENT_JOBS=1
+        scheduler_schedule_tick "$nodes"
+        assert_eq "task_A task_D task_C" "$STARTED" "new head claims its cards first after release"
+    )
+
+    (
+        next_case
+        add_job task_A 0 bob 300
+        add_job task_B 0,1 bob 200
+        add_job task_D 2 alice 100
+        scheduler_consider_task() {
+            if any_device_in_use "$3"; then
+                scheduler_plan_defer device_in_use
+            else
+                if [[ "$2" == task_D ]]; then rm "$PENDING_DIR/task_B"; fi
+                scheduler_plan_start "$3" runnable
+            fi
+        }
+        scheduler_schedule_tick "$nodes"
+        assert_eq "task_A" "$STARTED" "cancellation during planning is checked before the backfill claim"
+    )
+
+    for first in 8 4; do
+        next_case
+        add_job task_A "auto:$first" bob 300
+        add_job task_B auto:8 bob 200
+        expected=task_A
+        if (( first == 4 )); then
+            add_job task_C 4,5,6,7 alice 100
+            expected="task_A task_C"
+        fi
+        for (( i=0; i<150; i++ )); do add_job "task_tail_$i" auto alice 10; done
+        scheduler_schedule_tick "$nodes"
+        assert_eq "$expected" "$STARTED" "full inventory stops the backfill pass"
+        [[ ! -e "$TEST_ROOT/tail-device-reads" ]] || fail "full host still inspected a tail request"
+    done
+
+    next_case
+    add_job task_A auto:8 bob 500
+    add_job task_B none bob 400
+    add_job task_C none alice 100
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_B task_C" "$STARTED" "full devices do not prevent CPU work without a waiting head"
+
+    # Neither a saturated auto allowlist nor an unknown inventory proves that
+    # explicit requests cannot run. A physical inventory can have gaps.
+    (
+        AVAILABLE_DEVICES=0
+        sparse="$TEST_ROOT/sparse-devices"
+        empty="$TEST_ROOT/unknown-devices"
+        mkdir "$sparse" "$empty"
+        touch "$sparse"/davinci{0,9} "$empty/davinci_manager"
+        for inventory in "$sparse" "$empty"; do
+            next_case
+            add_job task_A 0 bob 300
+            add_job task_B 0,9 bob 200
+            add_job task_C 9 alice 100
+            scheduler_schedule_tick "$inventory"
+            assert_eq "task_A task_C" "$STARTED" "explicit card outside the auto pool stays eligible"
+        done
+    )
+
+    next_case
+    source "$REPO_DIR/schedulers/pool_aware_reservation.sh"
+    add_job task_A 0 bob 400
+    add_job task_B auto:4 bob 300 0,1,2,3
+    add_job task_C 1,2 bob 200
+    add_job task_D auto:2 alice 100 4,5
+    scheduler_schedule_tick "$nodes"
+    assert_eq "task_A task_D" "$STARTED" "backfill respects the waiting head's reserved pool"
+)
+
+# Exercise the real CLI and claim boundary together. Hold a backfill between
+# its barrier check and rename, then start cancellation from another process.
+(
+    reset_case
+    RUNNING_DIR="$TEST_ROOT/running"
+    mkdir -p "$RUNNING_DIR"
+    head=task_20260101_100000_301
+    small=task_20260101_100001_302
+    make_task "$head"
+    make_task "$small"
+    mv() {
+        touch "$TEST_ROOT/inside-claim"
+        for ((i=0; i<200; i++)); do
+            [[ -e "$TEST_ROOT/allow-claim" ]] && break
+            sleep .03
+        done
+        [[ -e "$TEST_ROOT/allow-claim" ]] && command mv "$@"
+    }
+    scheduler_claim_pending "$PENDING_DIR/$small" "$small" "$PENDING_DIR/$head" &
+    claim=$!
+    for ((i=0; i<200; i++)); do [[ -e "$TEST_ROOT/inside-claim" ]] && break; sleep .03; done
+    [[ -e "$TEST_ROOT/inside-claim" ]]
+    cat > "$FAKE_BIN/flock" <<'SH'
+#!/bin/bash
+if [[ $1 == -x ]]; then touch "$CANCEL_STARTED"; fi
+exec /usr/bin/flock "$@"
+SH
+    chmod +x "$FAKE_BIN/flock"
+    CANCEL_STARTED="$TEST_ROOT/cancelling" TASKQUEUE_CONF="$list_conf" \
+        bash "$REPO_DIR/task-submit.sh" --cancel "$head" >/dev/null &
+    cancel=$!
+    for ((i=0; i<200; i++)); do [[ -e "$TEST_ROOT/cancelling" ]] && break; sleep .03; done
+    [[ -e "$TEST_ROOT/cancelling" && -f "$PENDING_DIR/$head" ]]
+    touch "$TEST_ROOT/allow-claim"
+    wait "$claim"
+    wait "$cancel"
+    [[ ! -e "$PENDING_DIR/$head" && -e "$RUNNING_DIR/$small" ]]
+    make_task "$small"
+    if scheduler_claim_pending "$PENDING_DIR/$small" "$small" "$PENDING_DIR/$head"; then
+        fail "a previously cancelled head allowed a backfill start"
+    fi
+    rm "$FAKE_BIN/flock"
+)
 
 # Ledger query helpers: only unexpired grants are visible.
 reset_case

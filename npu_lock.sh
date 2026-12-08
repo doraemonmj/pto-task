@@ -303,7 +303,7 @@ for dev in "${need_lock[@]}"; do
 
     if [[ $timeout -eq 0 ]]; then
         echo "${C_DIM}[npu-lock] 获取设备 ${dev} 的锁 (无超时)...${C_RESET}" >&2
-        flock "$fd"
+        flock "$fd" || exit 1
     else
         echo "${C_DIM}[npu-lock] 获取设备 ${dev} 的锁 (timeout=${timeout}s)...${C_RESET}" >&2
         if ! flock -w "$timeout" "$fd" 2>/dev/null; then

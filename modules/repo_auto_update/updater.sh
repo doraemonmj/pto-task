@@ -198,11 +198,13 @@ if ! runuser -u "$REPO_AUTO_UPDATE_TEST_USER" -- env HOME="$test_home" \
     fail "candidate ${target:0:12} failed verification"
 fi
 
-if ! REPO_AUTO_UPDATE_ADAPTER_MODE=apply \
+if REPO_AUTO_UPDATE_ADAPTER_MODE=apply \
         "$REPO_AUTO_UPDATE_APPLY" "$checkout" "$target" "$checkout_root"; then
+    atomic_write "$RELEASE_FILE" "$target"
+    atomic_write "$SEQUENCE_FILE" "$sequence"
+    log "deployed ${target:0:12}"
+elif [[ $? == 75 ]]; then
+    log "deployment deferred; will retry ${target:0:12}"
+else
     fail "candidate ${target:0:12} failed application"
 fi
-
-atomic_write "$RELEASE_FILE" "$target"
-atomic_write "$SEQUENCE_FILE" "$sequence"
-log "deployed ${target:0:12}"

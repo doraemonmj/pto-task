@@ -23,12 +23,33 @@ EOF
 # Queue time is bounded and a timed-out pending task is canceled with its env.
 queue_id=task_20260101_000001_1
 touch "$STATE_DIR/pending/$queue_id" "$STATE_DIR/pending/$queue_id.env"
+listed_running=task_20260101_000000_9
+printf 'SUBMIT_USER=sample-user\nDEVICE=0\nCOMMAND=example\n' > "$STATE_DIR/running/$listed_running"
+touch "$STATE_DIR/running/$listed_running.env"
+done_id=task_20260101_000000_10
+cat > "$STATE_DIR/done/$done_id" <<'EOF'
+SUBMIT_TIME=2026-01-01T10:00:00Z
+START_TIME=2026-01-01T10:30:00Z
+FINISH_TIME=2026-01-01T10:30:18Z
+EXIT_CODE=0
+EOF
+submitter_tag="[user=$(id -un)]"
+TASKQUEUE_CONF="$TEST_ROOT/config/taskqueue.conf" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
+grep -F "$queue_id" "$TEST_ROOT/list.out" | grep -Fq "$submitter_tag"
+grep -F "$listed_running" "$TEST_ROOT/list.out" | grep -Fq '[user=sample-user]'
+grep -F "$done_id" "$TEST_ROOT/list.out" | grep -Eq '[[:space:]]18s[[:space:]]'
+if grep -Fq -e "$queue_id.env" -e "$listed_running.env" "$TEST_ROOT/list.out"; then
+    echo 'error: environment snapshot appeared as a task' >&2
+    exit 1
+fi
+rm -- "$STATE_DIR/running/$listed_running" "$STATE_DIR/running/$listed_running.env"
 if timeout 8 bash -c 'TASKQUEUE_CONF="$1" bash "$2" --timeout 1 --wait "$3"' \
     _ "$TEST_ROOT/config/taskqueue.conf" "$REPO_DIR/task-submit.sh" "$queue_id" \
     > "$TEST_ROOT/queue.out" 2>&1; then
     echo 'error: pending task did not time out' >&2
     exit 1
 fi
+grep -Fq "等待任务执行: $queue_id $submitter_tag" "$TEST_ROOT/queue.out"
 grep -Fq '排队等待超时 (1s)' "$TEST_ROOT/queue.out"
 [[ ! -e "$STATE_DIR/pending/$queue_id" && ! -e "$STATE_DIR/pending/$queue_id.env" ]]
 

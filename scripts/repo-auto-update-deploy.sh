@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Deploy an exact repository-controlled target after verification. Installation
-# and daemon activation happen only while the queue is empty and new submissions
-# are blocked by the update reservation lock.
+# and activation use the live-reload protocol when supported at both ends.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -53,7 +52,7 @@ replace_root_empty_file() {
     mv -Tf -- "$temp" "$destination"
 }
 
-[ -f "$CONFIG_FILE" ] || exit 0
+[ -f "$CONFIG_FILE" ] || { echo "Missing update configuration: $CONFIG_FILE" >&2; exit 1; }
 CONFIG_DIR="$(dirname "$CONFIG_FILE")"
 if [[ "$(id -u)" -ne 0 ]] ||
    ! root_control_path_is_safe "$TOOL_ROOT" directory ||
@@ -137,19 +136,7 @@ if [[ "$remote_revision" != "$CONTROLLED_TARGET" ]]; then
     exit 1
 fi
 
-installed_revision="$(cat "$APP_DIR/.pto-task-release" 2>/dev/null || true)"
-update_required=false
-if [[ "$remote_revision" != "$installed_revision" ]]; then
-    update_required=true
-    log "update available: installed=$(short_revision "${installed_revision:-unknown}") remote=$(short_revision "$remote_revision")"
-fi
-if [[ "$update_required" == false && ! -e "$RESTART_MARKER" ]]; then
-    log 'no update available'
-    exit 0
-fi
-
-# The module has already fetched and verified this exact candidate. Wait for an
-# idle queue; ignore .env sidecars, while any real task defers the deployment.
+# The legacy activation path uses a bounded idle wait.
 if [[ ! "$IDLE_WAIT_SECONDS" =~ ^[0-9]+$ ||
       ! "$IDLE_WAIT_MAX_SECONDS" =~ ^[0-9]+$ ||
       ! "$IDLE_RETRY_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
@@ -174,21 +161,43 @@ if [[ -L "$lock_file" || ! -f "$lock_file" ||
     exit 1
 fi
 exec 8>>"$lock_file"
-flock -x 8
-while :; do
-    busy=false
-    for queue_dir in "$STATE_DIR/pending" "$STATE_DIR/running"; do
-        if find "$queue_dir" -maxdepth 1 -type f ! -name '*.env' -print -quit 2>/dev/null | grep -q .; then
-            busy=true
-            break
-        fi
-    done
-    if [[ "$busy" == false ]]; then
+live_pid=""
+if [[ -r "$APP_DIR/lib/live-reload.sh" ]] &&
+   grep -qE '^ExecStart=.* --live-reload-v3$' "$checkout_repo/pto-task.service" 2>/dev/null; then
+    source "$APP_DIR/lib/live-reload.sh"
+    live_pid=$(live_scheduler_pid) || live_pid=""
+fi
+if [[ -n "$live_pid" ]]; then
+    flock -s 8
+    exec {dispatch_fd}<"$STATE_DIR/running/.dispatch-lock.env"
+    flock -x "$dispatch_fd"
+    lock_scheduler_install "$STATE_DIR/running"
+else
+    flock -x 8
+    if [[ -e "$STATE_DIR/running/.activation-lock.env" ]]; then
+        exec {activation_fd}<"$STATE_DIR/running/.activation-lock.env"
+        flock -x "$activation_fd"
+    fi
+fi
+installed_revision="$(cat "$APP_DIR/.pto-task-release" 2>/dev/null || true)"
+update_required=false
+if [[ "$remote_revision" != "$installed_revision" ]]; then
+    update_required=true
+    log "update available: installed=$(short_revision "${installed_revision:-unknown}") remote=$(short_revision "$remote_revision")"
+fi
+if [[ "$update_required" == false && ! -e "$RESTART_MARKER" ]]; then
+    log 'no update available'
+    exit 0
+fi
+
+while [[ -z "$live_pid" ]]; do
+    queued=$(find "$STATE_DIR/pending" "$STATE_DIR/running" -maxdepth 1 -type f ! -name '*.env' -print -quit) || exit 1
+    if [[ -z "$queued" ]]; then
         break
     fi
     if (( elapsed >= IDLE_WAIT_SECONDS )); then
         log "skip update: queue remained busy for ${IDLE_WAIT_SECONDS}s after fetch"
-        exit 0
+        exit 75
     fi
     sleep "$IDLE_RETRY_SECONDS"
     elapsed=$((elapsed + IDLE_RETRY_SECONDS))
@@ -250,7 +259,11 @@ if [[ "$update_required" == true ]]; then
     fi
 fi
 
-if [[ -e "$RESTART_MARKER" ]]; then
+if [[ -e "$RESTART_MARKER" && -n "$live_pid" ]]; then
+    reload_installed_scheduler "$STATE_DIR/running" "$live_pid" || exit 1
+    rm -f "$RESTART_MARKER" "$ACTIVATION_RETRY_MARKER"
+    log "activated revision ${remote_revision:0:12} in place (pid=$live_pid)"
+elif [[ -e "$RESTART_MARKER" ]]; then
     daemon_should_activate=false
     if systemctl is-active --quiet pto-task.service ||
        systemctl is-active --quiet taskqueue.service; then

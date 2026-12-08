@@ -16,20 +16,26 @@ PRIORITY_GRANT_MAX_DAYS=14
 
 # The daemon sources this module inside load_scheduler(). Keep username keys
 # associative after that function returns.
-declare -gA PRIORITY_GRANT_UNTIL=()
+declare -gA PRIORITY_GRANT_UNTIL=() PRIORITY_GRANTED_AT=()
 
 # Populate PRIORITY_GRANT_UNTIL[user]=expiry_epoch with unexpired grants.
 priority_load_grants() {
-    local line user expiry now
+    local line user expiry granted now
     PRIORITY_GRANT_UNTIL=()
+    PRIORITY_GRANTED_AT=()
     [[ -n "${PRIORITY_FILE:-}" && -r "$PRIORITY_FILE" ]] || return 0
     printf -v now '%(%s)T' -1
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line#"${line%%[![:space:]]*}"}"
         [[ -n "$line" && "$line" != \#* ]] || continue
-        read -r user expiry _ <<< "$line"
+        read -r user expiry granted _ <<< "$line"
         [[ "$user" =~ ^[A-Za-z0-9._-]+$ && "$expiry" =~ ^[0-9]+$ ]] || continue
-        (( expiry > now )) && PRIORITY_GRANT_UNTIL["$user"]="$expiry"
+        (( expiry > now )) || continue
+        # Older ledgers without a start date grant priority from submission.
+        granted=${granted:-0}
+        [[ "$granted" =~ ^[0-9]+$ ]] && (( granted <= now )) || continue
+        PRIORITY_GRANT_UNTIL["$user"]="$expiry"
+        PRIORITY_GRANTED_AT["$user"]="$granted"
     done < "$PRIORITY_FILE"
     return 0
 }
@@ -107,4 +113,98 @@ priority_remove_grant() {
             exit 1
         }
     ) 9>>"$dir/.priority.lock"
+}
+
+# --- Priority ordering ------------------------------------------------------
+#
+# Head-of-queue grants are evaluated on every tick, so they need no timer and
+# expire on their own. A task joins the head bucket when its owner holds an
+# unexpired grant or when it has waited PRIORITY_AGING_SECONDS. Both buckets
+# keep FIFO order.
+#
+# Order the priority queue by when each task became eligible. A grant takes
+# effect at the later of publication and grant time. Aging takes effect only
+# after the full wait. Publication ctime provides a submitter-independent clock.
+#
+# PRIORITY_AGING_SECONDS=0 disables the mechanism and restores plain FIFO.
+
+SCHEDULER_ORDERED_TASKS=()
+SCHEDULER_PRIORITY_COUNT=0
+
+scheduler_order_pending_tasks() {
+    local report_error="${1:-log}"
+    local file owner ctime rest record now_ns threshold submitted_ns entry_ns grant_ns
+    local -a priority_records=()
+    local -a files=() normal=()
+    local -A classified=()
+
+    SCHEDULER_PRIORITY_COUNT=0
+    SCHEDULER_ORDERED_TASKS=()
+    for file in "$PENDING_DIR"/task_*; do
+        [[ "$file" != *.env && -f "$file" ]] && files+=("$file")
+    done
+    (( ${#files[@]} )) || return 0
+
+    threshold="${PRIORITY_AGING_SECONDS:-0}"
+    if [[ ! "$threshold" =~ ^[0-9]+$ ]] || (( threshold == 0 )); then
+        SCHEDULER_ORDERED_TASKS=("${files[@]}")
+        return 0
+    fi
+
+    priority_load_grants || return 1
+    now_ns=$(date +%s%N) || return 1
+
+    # Publication renames the pending file and sets its ctime.
+    # Batch stat inputs to stay below ARG_MAX even on a backed-up queue.
+    while IFS= read -r -d '' record; do
+        owner=${record%% *}
+        rest=${record#* }
+        ctime=${rest%% *}
+        file=${rest#* }
+        [[ -n "$owner" && "$ctime" =~ ^[0-9]+\.[0-9]{9}$ && -n "$file" ]] || continue
+        submitted_ns=${ctime/./}
+        entry_ns=""
+        if (( (now_ns - submitted_ns) / 1000000000 >= threshold )); then
+            entry_ns=$((submitted_ns + threshold * 1000000000))
+        fi
+        if [[ -n "${PRIORITY_GRANTED_AT[$owner]:-}" ]]; then
+            grant_ns=$((PRIORITY_GRANTED_AT[$owner] * 1000000000))
+            (( grant_ns < submitted_ns )) && grant_ns=$submitted_ns
+            if [[ -z "$entry_ns" ]] || (( grant_ns < entry_ns )); then
+                entry_ns=$grant_ns
+            fi
+        fi
+        if [[ -n "$entry_ns" ]]; then
+            priority_records+=("$entry_ns $submitted_ns $file")
+            classified["$file"]=priority
+        else
+            classified["$file"]=normal
+        fi
+    done < <(printf '%s\0' "${files[@]}" |
+        LC_ALL=C xargs -0 -r stat --printf='%U %.9Z %n\0' -- 2>/dev/null)
+
+    # A cancellation can legitimately leave a stat record missing. Any live
+    # task without metadata could be the priority head: retry the whole tick.
+    for file in "${files[@]}"; do
+        [[ -f "$file" ]] || continue
+        case "${classified[$file]:-}" in
+            priority) ;;
+            normal) normal+=("$file") ;;
+            *) "$report_error" "defer dispatch: priority metadata unavailable for $file"; return 1 ;;
+        esac
+    done
+    SCHEDULER_PRIORITY_COUNT=${#priority_records[@]}
+    if (( SCHEDULER_PRIORITY_COUNT )); then
+        # Tasks admitted by the same grant keep submission order, then task ID.
+        while IFS= read -r -d '' record; do
+            rest=${record#* }
+            SCHEDULER_ORDERED_TASKS+=("${rest#* }")
+        done < <(printf '%s\0' "${priority_records[@]}" | LC_ALL=C sort -z -k1,1n -k2,2n -k3)
+        if (( ${#SCHEDULER_ORDERED_TASKS[@]} != SCHEDULER_PRIORITY_COUNT )); then
+            SCHEDULER_ORDERED_TASKS=()
+            "$report_error" "defer dispatch: incomplete priority ordering"
+            return 1
+        fi
+    fi
+    SCHEDULER_ORDERED_TASKS+=("${normal[@]}")
 }

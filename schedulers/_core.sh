@@ -7,7 +7,7 @@
 # performs the atomic pending -> running transition.
 
 # shellcheck source=_priority.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_priority.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_priority.sh" || return 1
 
 SCHEDULER_CORE_API_VERSION=1
 
@@ -422,6 +422,7 @@ scheduler_find_free_devices() {
 scheduler_start_planned_task() {
     local task_file="$1" task_id="$2" pending_request="$3"
     local pending_device_count="$4" device_pool="$5" assigned="$6"
+    local priority_barrier=${7:-}
     local current_request current_pool current_affinity current_allocation_pools effective assigned_count
     local -a assigned_ids=()
 
@@ -505,81 +506,10 @@ scheduler_start_planned_task() {
         return 1
     fi
 
-    start_pending_task "$task_file" "$task_id" "$assigned" "$pending_device_count"
-}
-
-# --- Priority ordering ------------------------------------------------------
-#
-# Head-of-queue grants are evaluated on every tick, so they need no timer and
-# expire on their own. A task joins the head bucket when its owner holds an
-# unexpired grant or when it has waited PRIORITY_AGING_SECONDS. Both buckets
-# keep FIFO order.
-#
-# Aging is what bounds an ordinary user's wait. Submission order is queue order,
-# so an aged task re-enters the head bucket at its true FIFO position: a grant
-# can reorder only tasks younger than the threshold, and every ordinary task
-# reaches the head bucket after waiting at most the threshold (plus the backlog
-# older than it). ctime is the submission clock because a file owner can
-# backdate mtime with touch, while ctime only moves forward.
-#
-# PRIORITY_AGING_SECONDS=0 disables the mechanism and restores plain FIFO.
-
-SCHEDULER_ORDERED_TASKS=()
-SCHEDULER_PRIORITY_COUNT=0
-
-scheduler_order_pending_tasks() {
-    local file owner ctime rest record now threshold
-    local -a files=() head=() normal=()
-    local -A classified=()
-
-    SCHEDULER_PRIORITY_COUNT=0
-    SCHEDULER_ORDERED_TASKS=()
-    for file in "$PENDING_DIR"/task_*; do
-        [[ "$file" != *.env && -f "$file" ]] && files+=("$file")
-    done
-    (( ${#files[@]} )) || return 0
-
-    threshold="${PRIORITY_AGING_SECONDS:-0}"
-    if [[ ! "$threshold" =~ ^[0-9]+$ ]] || (( threshold == 0 )); then
-        SCHEDULER_ORDERED_TASKS=("${files[@]}")
-        return 0
-    fi
-
-    priority_load_grants || return 1
-    printf -v now '%(%s)T' -1
-
-    # Publication renames the pending file and sets its ctime. Sort the full
-    # timestamp numerically (including nanoseconds), then the pathname for ties.
-    # Batch stat inputs to stay below ARG_MAX even on a backed-up queue.
-    while IFS= read -r -d '' record; do
-        owner=${record%% *}
-        rest=${record#* }
-        ctime=${rest%% *}
-        file=${rest#* }
-        [[ -n "$owner" && "$ctime" =~ ^[0-9]+\.[0-9]{9}$ && -n "$file" ]] || continue
-        if [[ -n "${PRIORITY_GRANT_UNTIL[$owner]:-}" ]] ||
-           (( now - ${ctime%.*} >= threshold )); then
-            head+=("$file")
-            classified["$file"]=priority
-        else
-            classified["$file"]=normal
-        fi
-    done < <(printf '%s\0' "${files[@]}" |
-        LC_ALL=C xargs -0 -r stat --printf='%U %.9Z %n\0' -- 2>/dev/null |
-        LC_ALL=C sort -z -k2,2n -k3)
-
-    # A cancellation can legitimately leave a stat record missing. Any live
-    # task without metadata could be the priority head: retry the whole tick.
-    for file in "${files[@]}"; do
-        [[ -f "$file" ]] || continue
-        case "${classified[$file]:-}" in
-            priority) ;;
-            normal) normal+=("$file") ;;
-            *) log "defer dispatch: priority metadata unavailable for $file"; return 1 ;;
-        esac
-    done
-    SCHEDULER_PRIORITY_COUNT=${#head[@]}
-    SCHEDULER_ORDERED_TASKS=("${head[@]}" "${normal[@]}")
+    # Cancellation can also happen while the policy plans or revalidates a
+    # backfill. Check the same barrier immediately before committing the start.
+    [[ -z "$priority_barrier" || -f "$priority_barrier" ]] || return 1
+    start_pending_task "$task_file" "$task_id" "$assigned" "$pending_device_count" "$priority_barrier"
 }
 
 # Return a reason only for requests which cannot fit even with all cards free.
@@ -617,22 +547,54 @@ scheduler_request_error() {
     fi
 }
 
+# Take shared locks only on the two pending records used by this decision.
+# A client cancelling either record takes its exclusive lock. Nonblocking
+# acquisition keeps a busy record from stalling the daemon's control loop.
+scheduler_claim_pending() (
+    local task_file=$1 task_id=$2 barrier=${3:-}
+    if [[ -n "$barrier" && "$barrier" != "$task_file" ]]; then
+        { exec 8<"$barrier"; } 2>/dev/null && flock -sn 8 && [[ -f "$barrier" ]] || return 1
+    fi
+    { exec 9<"$task_file"; } 2>/dev/null && flock -sn 9 || return 1
+    mv -- "$task_file" "$RUNNING_DIR/$task_id" 2>/dev/null || return 1
+    if [[ -f "${task_file}.env" ]] && ! mv -- "${task_file}.env" "$RUNNING_DIR/${task_id}.env"; then
+        parse_task_file "$RUNNING_DIR/$task_id"
+        write_reject "$task_id" "error: could not claim the submitted environment"
+        rm -f -- "${task_file}.env"
+        return 1
+    fi
+)
+
 # Claim before publishing the terminal result, just as a start claims before
 # launching. If a client cancelled first, its result already owns the task.
 scheduler_reject_pending_task() (
     local task_file="$1" task_id="$2" reason="$3"
-    mv "$task_file" "$RUNNING_DIR/$task_id" 2>/dev/null || return 0
-    rm -f "$PENDING_DIR/${task_id}.env"
+    scheduler_claim_pending "$task_file" "$task_id" || return 0
     parse_task_file "$RUNNING_DIR/$task_id"
     log "reject $task_id: $reason"
     write_reject "$task_id" "error: $reason"
 )
+
+# A full auto pool is insufficient: explicit jobs can use physical cards
+# outside it. Without a known inventory, keep scanning conservatively.
+scheduler_host_is_full() {
+    local device_root=$1 node id found=0
+    for node in "$device_root"/davinci[0-9]*; do
+        id=${node##*/davinci}
+        [[ "$id" =~ ^(0|[1-9][0-9]*)$ ]] || continue
+        any_device_in_use "$id" || return 1
+        found=1
+    done
+    (( found ))
+}
 
 # Traverse the pending queue once. Policy modules see a stable per-task snapshot
 # and return exactly one decision; all mutation remains in daemon core.
 scheduler_schedule_tick() {
     local task_file task_id pending_request pending_device_count device_pool
     local policy_failed=0 waiting_priority="" request_error index
+    local priority_started=0 backfill_below=0
+    local device_root=${1:-/dev}
 
     if declare -F scheduler_begin_tick >/dev/null && ! scheduler_begin_tick; then
         log "scheduler error: $SCHEDULER_MODE failed to begin tick"
@@ -642,13 +604,17 @@ scheduler_schedule_tick() {
     scheduler_order_pending_tasks || policy_failed=1
     for index in "${!SCHEDULER_ORDERED_TASKS[@]}"; do
         task_file=${SCHEDULER_ORDERED_TASKS[$index]}
-        # Every exit path below (policy defer, host limit, failed claim) obeys
-        # the same barrier. Start, rejection and cancellation all remove the
-        # pending file and immediately allow the next task through.
-        if [[ -n "$waiting_priority" && -f "$waiting_priority" ]]; then
+        # Only the first waiting priority task controls the rest of this
+        # snapshot. A later backfill start cannot open or extend its window.
+        if (( backfill_below )); then
+            # Earlier candidates have already been skipped for this head.
+            # If it disappears, the next tick must reconsider them first.
+            [[ -f "$waiting_priority" ]] || break
+        elif [[ -n "$waiting_priority" && -f "$waiting_priority" ]]; then
             break
+        else
+            waiting_priority=""
         fi
-        waiting_priority=""
         [[ -f "$task_file" ]] || continue
         [[ "$task_file" == *.env ]] && continue
 
@@ -660,13 +626,17 @@ scheduler_schedule_tick() {
         task_id=$(basename "$task_file")
         pending_request=$(read_field DEVICE "$task_file" || true)
         pending_device_count=$(device_request_count "$pending_request")
+        if [[ -n "$waiting_priority" ]] &&
+           (( pending_device_count <= 0 || pending_device_count >= backfill_below )); then
+            continue
+        fi
         device_pool=$(read_field DEVICE_POOL "$task_file" || true)
         # Part of the per-task snapshot the policy sees; the core consumes it in
         # allocation and validation so policies cannot opt out of the invariant.
         SCHEDULER_TASK_GROUP_AFFINITY=$(scheduler_task_group_affinity "$task_file")
         SCHEDULER_TASK_ALLOCATION_POOLS=$(read_field DEVICE_ALLOCATION_POOLS "$task_file" || true)
         if (( index < SCHEDULER_PRIORITY_COUNT )); then
-            waiting_priority="$task_file"
+            if [[ -z "$waiting_priority" ]]; then waiting_priority="$task_file"; fi
             request_error=$(scheduler_request_error "$pending_request" "$pending_device_count" "$device_pool")
             if [[ -n "$request_error" ]]; then
                 scheduler_reject_pending_task "$task_file" "$task_id" "$request_error"
@@ -697,13 +667,22 @@ scheduler_schedule_tick() {
         case "$SCHEDULER_DECISION" in
             start)
                 scheduler_start_planned_task "$task_file" "$task_id" "$pending_request" \
-                    "$pending_device_count" "$device_pool" "$SCHEDULER_DECISION_DEVICES" || continue
+                    "$pending_device_count" "$device_pool" "$SCHEDULER_DECISION_DEVICES" "$waiting_priority" || continue
+                if [[ "$task_file" == "$waiting_priority" ]]; then priority_started=1; fi
                 if declare -F scheduler_task_started >/dev/null; then
                     scheduler_task_started "$task_id" "$SCHEDULER_DECISION_DEVICES" ||
                         log "scheduler warning: $SCHEDULER_MODE start notification failed for $task_id"
                 fi
+                if (( backfill_below )) && scheduler_host_is_full "$device_root"; then break; fi
                 ;;
             defer)
+                if (( priority_started && pending_device_count > 1 )) && [[ "$task_file" == "$waiting_priority" ]]; then
+                    case "$SCHEDULER_DECISION_REASON" in
+                        device_in_use|no_free_device|reservation_created)
+                            scheduler_host_is_full "$device_root" && break
+                            backfill_below=$pending_device_count ;;
+                    esac
+                fi
                 continue
                 ;;
             stop)

@@ -5,7 +5,7 @@ RequiresMountsFor=/home/pypto-tools/pto-task/app
 
 [Service]
 Type=simple
-ExecStart=/home/pypto-tools/pto-task/app/task-daemon
+ExecStart=/home/pypto-tools/pto-task/app/task-daemon --live-reload-v3
 Restart=on-failure
 RestartSec=5
 

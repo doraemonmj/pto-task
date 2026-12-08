@@ -1,7 +1,11 @@
 #!/bin/bash
 # task-daemon: root task queue daemon
 
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# Defer configuration signals until configuration and scheduler initialization finish.
+startup_hup=0
+trap 'startup_hup=1' HUP
+DAEMON_SCRIPT=$(readlink -f "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname "$DAEMON_SCRIPT")
 if [[ -n "${TASKQUEUE_CONF:-}" ]]; then
     CONF_FILE="$TASKQUEUE_CONF"
 elif [[ -f "$SCRIPT_DIR/../config/taskqueue.conf" ]]; then
@@ -514,6 +518,7 @@ reconcile_running() {
 # run one task
 run_task() {
     local task_id="$1"
+    if [[ -n "${dispatch_fd:-}" ]]; then exec {dispatch_fd}<&-; fi
 
     # 监管进程（本函数所在的后台 fork）的 pid，供 reap_orphans 判断"任务是否正在
     # 正常收尾"。必须用 $BASHPID 而非 $$：`run_task ... &` 是子 shell，$$ 在其中
@@ -584,7 +589,7 @@ run_task() {
     fi
 
     # 强制覆盖（优先级最高）
-    env_args+=(TASKQUEUE_INSIDE=1)
+    env_args+=(TASKQUEUE_INSIDE=1 NPU_LOCKED_DEVICE=)
     # 归属 marker：任务的每个后代都继承它，包括 setsid 出去、SID/PGID 都不再指向
     # 本任务的那些。清扫时靠它认人（见 marked_pids）。
     env_args+=(TASKQUEUE_TASK_ID="$task_id")
@@ -642,9 +647,9 @@ run_task() {
     } > "$task_script"
     chmod 644 "$task_script"
 
-    # daemon 统一包装 npu-lock（兼容旧任务：命令已含 npu-lock 则跳过）
+    # The outer lock owns the allocation. Legacy nested calls inherit it.
     local exec_cmd="bash '$task_script'"
-    if [[ -n "$DEVICE" && "$DEVICE" != "none" && "$COMMAND" != *npu-lock* ]]; then
+    if [[ -n "$DEVICE" && "$DEVICE" != "none" ]]; then
         local sample_cmd="" sample_user="$SUBMIT_USER"
         [[ "$TASK_EXECUTION_MODE" != root ]] || sample_user=root
         case "${USAGE_SAMPLING_ENABLED:-false}" in
@@ -735,15 +740,19 @@ run_task() {
     # 超时看门狗：超过 MAX_TIME 自动 kill（0=不限时）
     local watchdog_pid=""
     if (( effective_max_time > 0 )); then
-        (
-            sleep "$effective_max_time"
+        # The coprocess reads its private pipe. EOF means the supervisor
+        # exited; read timeout (>128) means the actual deadline expired.
+        coproc TASK_TIMER {
+            IFS= read -r -t "$effective_max_time"
+            (( $? > 128 )) || exit 0
             if kill -0 "$task_pid" 2>/dev/null; then
                 echo "[taskqueue] 任务超时 (${effective_max_time}s)，已自动终止" >> "$task_log"
                 kill -TERM -- -"$task_pid" 2>/dev/null
-                sleep 3
+                IFS= read -r -t 3
+                (( $? > 128 )) || exit 0
                 kill -0 "$task_pid" 2>/dev/null && kill -KILL -- -"$task_pid" 2>/dev/null
             fi
-        ) &
+        }
         watchdog_pid=$!
     fi
 
@@ -751,7 +760,10 @@ run_task() {
     local exit_code=$?
 
     # 取消看门狗
-    [ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null && wait "$watchdog_pid" 2>/dev/null
+    if [[ -n "$watchdog_pid" ]]; then
+        kill "$watchdog_pid" 2>/dev/null
+        wait "$watchdog_pid" 2>/dev/null
+    fi
 
     # leader 退出后清扫：python/tee 等后代可能脱离 leader（reparent 到 init）仍在占用
     # NPU。不清扫就会把卡泄漏给已"完成"的任务，调度器误判空闲后引发双占卡。
@@ -814,14 +826,13 @@ start_pending_task() {
 
     log "processing: $task_id"
 
-    if ! mv "$task_file" "$RUNNING_DIR/$task_id" 2>/dev/null; then
-        log "skip $task_id (already taken)"
+    if ! scheduler_claim_pending "$task_file" "$task_id" "${5:-}"; then
+        log "skip $task_id (claim did not complete)"
         return 1
     fi
     # Older clients may create task metadata with mode 600. Normalize it so
     # every queue user can continue to inspect running tasks.
     chmod 644 "$RUNNING_DIR/$task_id" 2>/dev/null || log "warning: cannot normalize permissions for $task_id"
-    [ -f "$PENDING_DIR/${task_id}.env" ] && mv "$PENDING_DIR/${task_id}.env" "$RUNNING_DIR/${task_id}.env" 2>/dev/null
 
     # Resolve DEVICE only after the sticky-directory claim succeeds.
     if [[ -n "$pending_dev" && "$pending_dev" != "none" ]]; then
@@ -841,6 +852,7 @@ load_scheduler() {
     local scheduler_dir="$SCRIPT_DIR/schedulers"
     local scheduler_core="$scheduler_dir/_core.sh"
     local scheduler_module path
+    local priority_module="$scheduler_dir/_priority.sh"
 
     # A mode is an identifier, never a path. The leading-underscore core file
     # therefore cannot be selected, while adding a policy no longer requires a
@@ -855,7 +867,7 @@ load_scheduler() {
         echo "error: scheduler module directory is missing or unsafe: $scheduler_dir" >&2
         return 1
     fi
-    for path in "$scheduler_core" "$scheduler_module"; do
+    for path in "$priority_module" "$scheduler_core" "$scheduler_module"; do
         if [[ -L "$path" || ! -f "$path" ]]; then
             echo "error: unsupported SCHEDULER_MODE '$SCHEDULER_MODE'" >&2
             return 1
@@ -871,7 +883,7 @@ load_scheduler() {
             echo "error: scheduler module and its parent must be root-owned and not group/world-writable" >&2
             return 1
         fi
-        for path in "$scheduler_core" "$scheduler_module"; do
+        for path in "$priority_module" "$scheduler_core" "$scheduler_module"; do
             if [[ "$(stat -c %u "$path")" -ne 0 ||
                   $((8#$(stat -c %a "$path") & 8#022)) -ne 0 ]]; then
                 echo "error: scheduler module and its parent must be root-owned and not group/world-writable" >&2
@@ -882,8 +894,10 @@ load_scheduler() {
 
     unset SCHEDULER_CORE_API_VERSION
     # shellcheck source=schedulers/_core.sh
-    source "$scheduler_core"
+    source "$scheduler_core" || return 1
     if [[ "${SCHEDULER_CORE_API_VERSION:-}" != 1 ]] ||
+       ! declare -F priority_load_grants >/dev/null ||
+       ! declare -F scheduler_order_pending_tasks >/dev/null ||
        ! declare -F scheduler_schedule_tick >/dev/null ||
        ! declare -F scheduler_plan_start >/dev/null; then
         echo "error: scheduler core does not implement API version 1" >&2
@@ -894,7 +908,7 @@ load_scheduler() {
         scheduler_task_started 2>/dev/null || true
     unset SCHEDULER_MODULE_API_VERSION SCHEDULER_MODULE_NAME
     # shellcheck source=/dev/null
-    source "$scheduler_module"
+    source "$scheduler_module" || return 1
     if [[ "${SCHEDULER_MODULE_API_VERSION:-}" != 2 ]] ||
        [[ "${SCHEDULER_MODULE_NAME:-}" != "$SCHEDULER_MODE" ]] ||
        ! declare -F scheduler_consider_task >/dev/null; then
@@ -924,11 +938,35 @@ if [ "$(id -u)" -ne 0 ] && [ -z "${TASKQUEUE_ALLOW_USER:-}" ]; then
     exit 1
 fi
 
+# A separate process checks the candidate before the live shell execs it.
+if [[ "${1:-}" == --check-live-reload ]]; then
+    [[ "$STATE_DIR" == "$2" && "$LOGS_DIR" == "$3" ]] || {
+        echo "in-place reload cannot move the active state or logs directory" >&2
+        exit 1
+    }
+    exit 0
+fi
+live_reload=false
+reload_nonce=""
+inherited_workers=()
+if [[ "${1:-}" == --live-reload-v3 ]]; then
+    live_reload=true
+    shift
+    reload_nonce=${1:-}
+    if [[ -n "$reload_nonce" ]]; then
+        [[ "$reload_nonce" =~ ^[0-9a-f-]{36}$ ]] || exit 2
+        shift
+        inherited_workers=("$@")
+    fi
+    (umask 077; : >> "$RUNNING_DIR/.activation-lock.env" && : >> "$RUNNING_DIR/.dispatch-lock.env") || exit 1
+    exec {dispatch_fd}<"$RUNNING_DIR/.dispatch-lock.env" || exit 1
+fi
+
 # 单例保护：防止多个 daemon 同时运行
 PID_FILE="$STATE_DIR/task-daemon.pid"
 if [ -f "$PID_FILE" ]; then
     old_pid=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    if [[ -n "$old_pid" && "$old_pid" != "$$" ]] && kill -0 "$old_pid" 2>/dev/null; then
         echo "error: task-daemon already running (pid=$old_pid)" >&2
         exit 1
     fi
@@ -945,6 +983,7 @@ log "device groups: ${DEVICE_GROUPS:-<none>}"
 RUNNING=true
 cleanup() {
     RUNNING=false
+    if [[ -n "${preflight_pid:-}" ]]; then kill -TERM "$preflight_pid" 2>/dev/null; fi
     log "stopping, killing running jobs"
     # Kill setsid'd task process groups (read TASK_PID from running files)。
     # 只发 SIGTERM 不等：systemd 的 stop timeout 有限，宽限交给下次启动的 reconcile。
@@ -966,6 +1005,7 @@ cleanup() {
 }
 trap cleanup SIGTERM SIGINT
 trap 'reload_runtime_config' SIGHUP
+if (( startup_hup )); then reload_runtime_config; fi
 
 # 启动时加载一次设备白名单到内存
 load_runtime_devices
@@ -982,16 +1022,17 @@ MONITOR_SEQ=0
 MONITOR_LAST_SECONDS=-2
 MONITOR_LAST_POLICY=""
 MONITOR_FAILED=0
+DISPATCH_PAUSED=0
 
 publish_monitor() {
     [[ -n "$MONITOR_IDENTITY" ]] || return 0
     local maintenance=0 reserved_task="" reserved_devices="" policy output monitor_pool
     [[ -f "$MAINT_FILE" ]] && maintenance=1
-    if [[ "$maintenance" == 0 && "${POOL_AWARE_RESERVATION_ACTIVE:-0}" == 1 ]]; then
+    if [[ "$maintenance" == 0 && "$DISPATCH_PAUSED" == 0 && "${POOL_AWARE_RESERVATION_ACTIVE:-0}" == 1 ]]; then
         reserved_task="$POOL_AWARE_RESERVATION_RESERVED_TASK"
         reserved_devices="$POOL_AWARE_RESERVATION_DEVICES"
     fi
-    policy="$maintenance|$reserved_task|$reserved_devices|${RUNTIME_DEVICES:-}|$IN_USE_SET|$MONITOR_FAILED"
+    policy="$maintenance|$DISPATCH_PAUSED|$reserved_task|$reserved_devices|${RUNTIME_DEVICES:-}|$IN_USE_SET|$MONITOR_FAILED"
     if [[ "${SCRIPT_DIR##*/}" == app ]]; then
         output="$SCRIPT_DIR/../state/monitor.json"
     else
@@ -1013,13 +1054,13 @@ publish_monitor() {
     timeout --kill-after=1s 1s python3 -I "$SCRIPT_DIR/monitor.py" publish "$MONITOR_IDENTITY" \
         "$STATE_DIR" "$MONITOR_VERSION" "$MONITOR_SEQ" "$SCHEDULER_MODE" "$MAX_CONCURRENT" \
         "$monitor_pool" "$DEVICE_GROUPS" \
-        "$reserved_task" "$reserved_devices" "$maintenance" "$MONITOR_FAILED" \
+        "$reserved_task" "$reserved_devices" "$maintenance" "$MONITOR_FAILED" "$DISPATCH_PAUSED" \
         >/dev/null || log "warning: monitor snapshot publication failed"
     return 0
 }
 
 # 回收上次遗留的 running 任务，释放被永久占用的设备
-reconcile_running
+if [[ -z "$reload_nonce" ]]; then reconcile_running; fi
 
 reap_jobs() {
     local new_pids=()
@@ -1044,7 +1085,7 @@ count_running_tasks() {
     echo "$n"
 }
 
-JOB_PIDS=()
+JOB_PIDS=("${inherited_workers[@]}")  # Supervisors still have the same parent after exec.
 declare -A REAP_SEEN   # task_id -> 连续观察到 leader 已死的轮数
 
 # 监管进程（run_task 的后台 fork）是否还活着。
@@ -1172,7 +1213,73 @@ process_kills() {
     done
 }
 
+# Only the installer holds the request inode exclusively. Open it read-only:
+# a cancelled request must never be recreated by the liveness probe.
+reload_owner_alive() {
+    local rc=0
+    flock -xn -E 75 6 6<"$1" 2>/dev/null || rc=$?
+    [[ $rc == 75 ]]
+}
+
+reload_between_ticks() {
+    local request nonce
+    if [[ -z "$preflight_pid" ]]; then
+        for request in "$RUNNING_DIR"/.reload-"$$"-*.pending.env; do
+            [[ -f "$request" ]] || continue
+            nonce=${request##*/.reload-$$-}
+            nonce=${nonce%.pending.env}
+            if [[ ! "$nonce" =~ ^[0-9a-f-]{36}$ ]] || ! reload_owner_alive "$request"; then
+                rm -f -- "$request"
+                continue
+            fi
+            preflight_request=$request
+            timeout -k 2s 50s /bin/bash -c '
+                /bin/bash -n "$1" && exec /bin/bash "$1" --check-live-reload "$2" "$3"
+            ' _ "$DAEMON_SCRIPT" "$STATE_DIR" "$LOGS_DIR" >>"$LOG_FILE" 2>&1 &
+            preflight_pid=$!
+            break
+        done
+        return
+    fi
+    request=$preflight_request
+    if [[ ! -f "$request" ]] || ! reload_owner_alive "$request"; then
+        kill -TERM "$preflight_pid" 2>/dev/null
+        rm -f -- "$request"
+    fi
+    kill -0 "$preflight_pid" 2>/dev/null && return
+    local rc=0
+    wait "$preflight_pid" || rc=$?
+    preflight_pid=""
+    [[ -f "$request" ]] || return
+    if (( rc )); then
+        log "candidate failed preflight; continuing with the loaded scheduler"
+        mv -T -- "$request" "${request%.pending.env}.rejected.env" 2>/dev/null
+        return
+    fi
+
+    # The installer releases this lock only after publishing its lease.
+    # Recheck that lease under the lock before committing. Keep fd 7 across
+    # exec so another installer cannot replace files during startup.
+    exec 7<"$RUNNING_DIR/.activation-lock.env" || return
+    local claimed=${request%.pending.env}.claimed.env
+    if "$RUNNING" && flock -xn 7 && mv -T -- "$request" "$claimed" && reload_owner_alive "$claimed"; then
+        nonce=${request##*/.reload-$$-}
+        nonce=${nonce%.pending.env}
+        log "activating installed scheduler in place (pid=$$)"
+        exec {dispatch_fd}<&-
+        exec /bin/bash "$DAEMON_SCRIPT" --live-reload-v3 "$nonce" "${JOB_PIDS[@]}"
+    fi
+    exec 7<&-
+}
+
+preflight_pid=""
+if [[ -n "$reload_nonce" ]]; then
+    # Readiness is observable even when the filesystem cannot write an ACK.
+    rm -f -- "$RUNNING_DIR/.reload-$$-$reload_nonce.claimed.env"
+    exec 7<&-
+fi
 while $RUNNING; do
+    if [[ "$live_reload" == true ]]; then reload_between_ticks; fi
     reap_jobs
     process_kills
     reap_orphans
@@ -1185,6 +1292,7 @@ while $RUNNING; do
     update_in_use_set
 
     # 维护模式：跳过调度，但继续处理 kill 和 reap
+    DISPATCH_PAUSED=0
     if [ -f "$MAINT_FILE" ]; then
         publish_monitor
         sleep "$POLL_INTERVAL"
@@ -1192,7 +1300,14 @@ while $RUNNING; do
     fi
 
     MONITOR_FAILED=0
-    scheduler_schedule_tick || MONITOR_FAILED=1
+    if [[ "$live_reload" == false ]]; then
+        scheduler_schedule_tick || MONITOR_FAILED=1
+    elif flock -sn "$dispatch_fd"; then
+        scheduler_schedule_tick || MONITOR_FAILED=1
+        flock -u "$dispatch_fd"
+    else
+        DISPATCH_PAUSED=1
+    fi
     publish_monitor
 
     sleep "$POLL_INTERVAL"

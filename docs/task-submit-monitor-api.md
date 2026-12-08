@@ -71,6 +71,7 @@ TASKQUEUE_DEVICE_CONF 或 TASKQUEUE_INSIDE 影响。两个命令别名均解析�
 它不保证新任务立即启动：维护、并发上限、先到任务、项目策略、八卡限额和同组约束
 仍然生效。`dispatching=true` 只表示本轮允许调度，不表示仍有并发余量。
 维护时 accepting_submissions 和 dispatching 都是 false；正在运行的占用仍保留。
+原地升级暂停派发时，accepting_submissions 为 true，dispatching 为 false，reason 为 scheduler_upgrade。
 
 `allocated` 包括启动和清理阶段。allocation 来自 daemon 的运行队列，结合监管进程
 PID + /proc start_ticks 校验；身份缺失、已结束或复用时保留 allocation，但设备显示
@@ -127,7 +128,7 @@ last_observation，occupying_users 为 null。消费者必须先检查 status / 
 
 ## 部署和验证
 
-本次只交付代码，未操作运行中的服务。沿用现有升级保护：
+使用部署脚本升级并验证监控接口：
 
 ```bash
 # 从已审核的 npu-taskqueue checkout 执行，沿用本机已有部署参数
@@ -137,12 +138,12 @@ task-submit --monitor --json
 pto-task --monitor --json
 ```
 
-deploy.sh 在维护及升级锁保护下安装文件；发现 running 任务会返回 3 并拒绝重启。
-等待任务自然结束后再次执行同一命令即可。不要直接 systemctl restart：旧 daemon 的
-TERM 清理会终止其任务。setup.sh 单独执行只更新文件并留下 restart-required 标记。
+支持原地升级的调度器由 deploy.sh 在派发间隙重载。首次从旧调度器迁移时，
+如果有排队或运行中的任务，deploy.sh 返回 3。等两个队列都清空后再执行。
+直接 systemctl restart 会终止运行任务。setup.sh 单独执行只更新文件并留下 restart-required 标记。
 原有 daemon 在安全激活前不会获得此功能；新 CLI 此时明确返回 snapshot_missing。
 新版本上线后再次更新文件时，监控 producer.version 仍报告实际运行 daemon 的旧版本。
-原有自动更新仍按既定 manifest、空闲检查和重试机制激活，未改写发布目标或本机配置。
+原有自动更新仍按既定 manifest、版本兼容性检查和重试机制激活，未改写发布目标或本机配置。
 
 回归测试（普通账号，标准 umask，所有 daemon/任务都在临时目录）：
 
