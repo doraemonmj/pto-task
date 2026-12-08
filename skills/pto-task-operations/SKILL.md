@@ -13,6 +13,10 @@ allocation, then submit only the on-device run. CPU-only queued work uses
 
 ## Before submitting
 
+Read the opening configuration section of `task-submit --list` on the target
+host for its runtime cap and scheduling policy. A positive cap applies even
+with `--max-time 0`. Timing starts when the task runs.
+
 Split preparation from the run. Build and prepare first, check the exit status,
 then submit the smallest allocation that fits:
 
@@ -43,7 +47,8 @@ cmake --build build -j 8 &&
 ## While the task runs
 
 - Use `--status`, `--log`, `--wait`, `--cancel` and `--kill` with the task id.
-- Long runs need `--max-time 0`; the default 300 s kills the task.
+- The default requested runtime is 300 seconds. Longer runs can request a
+  higher limit within the host cap.
 - Interactive runs use `-i` with `--run` and a real terminal (line-based stdin
   only; stdin cannot be reconnected after a disconnect).
 - Do not call `task-submit` inside a task (nested submissions are rejected) and
