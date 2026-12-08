@@ -44,7 +44,7 @@ unset PTOAS_BASE
 PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
-unset DEVICE_GROUPS
+unset DEVICE_GROUPS PRIORITY_AGING_SECONDS
 if [ -f "$CONF_FILE" ]; then
     source "$CONF_FILE"
 fi
@@ -2226,12 +2226,24 @@ list_tasks() {
     show_priority_banner
 
     # Pending
-    local pending_files=("$PENDING_DIR"/task_*)
+    local pending_files=() priority_count=0 index f priority_tag
+    local PRIORITY_AGING_SECONDS="${PRIORITY_AGING_SECONDS:-1800}"
     echo "${C_BOLD}=== Pending ===${C_RESET}"
-    if [[ -f "${pending_files[0]}" ]]; then
-        for f in "${pending_files[@]}"; do
-            [[ -f "$f" ]] || continue
-            [[ "$f" == *.env ]] && continue
+    if declare -F scheduler_order_pending_tasks >/dev/null && scheduler_order_pending_tasks :; then
+        pending_files=("${SCHEDULER_ORDERED_TASKS[@]}")
+        priority_count=$SCHEDULER_PRIORITY_COUNT
+    else
+        pending_files=("$PENDING_DIR"/task_*)
+        echo "  优先队列顺序暂不可用"
+    fi
+    if (( ${#pending_files[@]} )); then
+        for index in "${!pending_files[@]}"; do
+            f=${pending_files[index]}
+            [[ -f "$f" && "$f" != *.env ]] || continue
+            priority_tag=""
+            if (( index < priority_count )); then
+                priority_tag="[优先 #$((index + 1))] "
+            fi
             has_any=true
             local tid submit_user
             tid=$(basename "$f")
@@ -2245,7 +2257,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_CYAN}%-38s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "$submit_user" "$dev_tag" "$cmd"
+            printf "  ${C_CYAN}%-38s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
         done
         echo ""
     fi

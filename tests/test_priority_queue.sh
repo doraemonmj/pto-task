@@ -154,6 +154,28 @@ add_entry "$T3" bob 5
 grant bob "$FUTURE"
 assert_eq "$T2 $T3 $T1" "$(ordered_basenames)" "aged task joins the head bucket"
 
+# Exercise the actual CLI with the same ledger and stat records as dispatch.
+list_conf="$TEST_ROOT/taskqueue.conf"
+printf 'STATE_DIR="%s"\n' "$TEST_ROOT" > "$list_conf"
+ln -s "$PRIORITY_FILE" "$TEST_ROOT/taskqueue-priority.conf"
+list_pending_rows() {
+    TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list |
+        awk '/=== Pending ===/{pending=1;next} /=== Running ===/{pending=0}
+             pending && $1 ~ /^task_/ {
+                 rank = match($0, /\[优先 #[0-9]+\]/) ? substr($0, RSTART, RLENGTH) : "-"
+                 print $1, rank
+             }'
+}
+assert_eq "$(printf '%s\n' "$T2 [优先 #1]" "$T3 [优先 #2]" "$T1 -")" \
+    "$(list_pending_rows)" "list ranks aged and granted tasks in dispatch order"
+printf 'PRIORITY_AGING_SECONDS=0\n' >> "$list_conf"
+assert_eq "$(printf '%s\n' "$T1 -" "$T2 -" "$T3 -")" \
+    "$(list_pending_rows)" "list honors disabled priority"
+sed -i '/^PRIORITY_AGING_SECONDS=/d' "$list_conf"
+failed_list=$(PRIORITY_STAT_FAIL=1 TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list)
+[[ "$failed_list" == *优先队列顺序暂不可用* && "$failed_list" == *"$T2"* && "$failed_list" != *'[优先 #'* ]] ||
+    fail "unavailable ordering must preserve task visibility without guessing ranks"
+
 # A granted task enters first, then an ordinary task ages in, then another
 # granted task arrives. The oldest submission must occupy the middle.
 reset_case
