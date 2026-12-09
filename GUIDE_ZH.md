@@ -338,7 +338,13 @@ sudo task-submit --priority revoke alice             # 立即撤销
 
 排队超过 `--timeout` 时，客户端取消仍在排队的任务并返回失败；任务已经进入
 running 后，客户端一直等待结果，实际执行时长由 daemon 的 `--max-time` 限制。
-`--max-time 0` 会取消执行上限，此时客户端也会一直等到任务结束。
+`--max-time 0` 表示提交者不设时限，服务端仍执行管理员设置的上限。
+例如在 `taskqueue.conf` 设置 `MAX_TIME_HARD_CAP=180` 和
+`MAX_TIME_HARD_CAP_BY_USER="alice=3600,bob=0"`，alice 最多运行 1 小时，
+bob 可申请不限时，其他用户最多 3 分钟。省略 `--max-time` 时仍默认申请 300 秒。
+`task-submit --list` 向所有人展示默认上限和完整例外名单。
+修改后向调度器发送 SIGHUP，对之后启动的任务生效，已启动任务保留原截止时间。
+热加载遇到无效的例外名单时，调度器记录错误，继续使用上次有效名单，设备白名单等其他配置照常更新。
 
 ## 注意事项
 

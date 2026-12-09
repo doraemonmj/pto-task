@@ -29,6 +29,7 @@ if [[ -L "$CONFIG_DIR" || -L "$CONF_FILE" ||
     echo "error: $CONF_FILE and its parent must be root-owned, non-symlink, and not group/world-writable" >&2
     exit 1
 fi
+unset MAX_TIME_HARD_CAP_BY_USER
 source "$CONF_FILE"
 STATE_DIR="${STATE_DIR:-${BASE_DIR:-}}"
 if [[ -z "$STATE_DIR" ]]; then
@@ -323,16 +324,17 @@ load_runtime_devices() {
 # SIGHUP 热加载不会改变 BASE_DIR；目录迁移仍需要停服。
 reload_runtime_config() {
     local old_state="$STATE_DIR"
-    local new_max new_cap new_grace new_priority
+    local new_max new_cap new_user_caps new_grace new_priority
 
     # 配置由 root 管理。只在信号路径读取明确支持热更新的键，不执行 shell。
     read_hot_key() {
         local wanted="$1" line value=""
-        while IFS= read -r line; do
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line=${line#"${line%%[![:blank:]]*}"}
             case "$line" in
                 "$wanted"=*) value="${line#*=}" ;;
             esac
-        done < "$CONF_FILE"
+        done < "$CONF_FILE" || return 1
         value="${value%%[[:space:]]#*}"
         value="${value%"${value##*[![:space:]]}"}"
         value="${value%\"}"; value="${value#\"}"
@@ -340,6 +342,10 @@ reload_runtime_config() {
         printf '%s' "$value"
     }
     new_max=$(read_hot_key MAX_CONCURRENT)
+    if ! new_user_caps=$(read_hot_key MAX_TIME_HARD_CAP_BY_USER) ||
+       ! parse_user_runtime_caps "$new_user_caps"; then
+        log "invalid MAX_TIME_HARD_CAP_BY_USER or unreadable config; keeping previous user runtime caps"
+    fi
     new_cap=$(read_hot_key MAX_TIME_HARD_CAP)
     new_grace=$(read_hot_key KILL_GRACE)
     new_priority=$(read_hot_key PRIORITY_AGING_SECONDS)
@@ -517,7 +523,7 @@ reconcile_running() {
 
 # run one task
 run_task() {
-    local task_id="$1"
+    local task_id="$1" hard_cap="$2"
     if [[ -n "${dispatch_fd:-}" ]]; then exec {dispatch_fd}<&-; fi
 
     # 监管进程（本函数所在的后台 fork）的 pid，供 reap_orphans 判断"任务是否正在
@@ -729,10 +735,15 @@ run_task() {
     # pending/ 是 1777，任务字段必须在 daemon 侧再次校验。
     local effective_max_time="$MAX_TIME"
     [[ "$effective_max_time" =~ ^[0-9]+$ ]] || effective_max_time=300
-    if [[ "$MAX_TIME_HARD_CAP" =~ ^[0-9]+$ ]] &&
-       (( MAX_TIME_HARD_CAP > 0 )) &&
-       (( effective_max_time == 0 || effective_max_time > MAX_TIME_HARD_CAP )); then
-        effective_max_time="$MAX_TIME_HARD_CAP"
+    effective_max_time=${effective_max_time#"${effective_max_time%%[!0]*}"}
+    effective_max_time=${effective_max_time:-0}
+    if [[ "$hard_cap" =~ ^[0-9]+$ ]] && (( 10#$hard_cap > 0 )); then
+        hard_cap=$((10#$hard_cap))
+        # An oversized decimal request must not wrap around and skip the watchdog.
+        if [[ "$((10#$effective_max_time))" != "$effective_max_time" ]] ||
+           (( effective_max_time == 0 || effective_max_time > hard_cap )); then
+            effective_max_time=$hard_cap
+        fi
     fi
 
     log "exec: pid=$task_pid (max_time=${effective_max_time}s)"
@@ -830,6 +841,24 @@ start_pending_task() {
         log "skip $task_id (claim did not complete)"
         return 1
     fi
+    # The claim preserves the submitter's file ownership. Capture it before
+    # rewriting DEVICE, which can replace the inode. Ignore client-supplied names.
+    local hard_cap=$MAX_TIME_HARD_CAP owner entry claimed="$RUNNING_DIR/$task_id"
+    if (( ${#USER_RUNTIME_CAPS[@]} )); then
+        if [[ -L "$claimed" ]] || ! owner=$(stat -c '%h:%U' -- "$claimed") ||
+           [[ "$owner" != 1:* || "$owner" == 1:UNKNOWN ]]; then
+            parse_task_file /dev/null
+            write_reject "$task_id" "error: cannot verify task owner for runtime limit"
+            return 1
+        fi
+        owner=${owner#1:}
+        for entry in "${USER_RUNTIME_CAPS[@]}"; do
+            if [[ "${entry%%=*}" == "$owner" ]]; then
+                hard_cap=${entry#*=}
+                break
+            fi
+        done
+    fi
     # Older clients may create task metadata with mode 600. Normalize it so
     # every queue user can continue to inspect running tasks.
     chmod 644 "$RUNNING_DIR/$task_id" 2>/dev/null || log "warning: cannot normalize permissions for $task_id"
@@ -840,7 +869,7 @@ start_pending_task() {
         IN_USE_SET="$IN_USE_SET$pending_dev,"
     fi
 
-    run_task "$task_id" &
+    run_task "$task_id" "$hard_cap" &
     JOB_PIDS+=($!)
     CURRENT_JOBS=$((CURRENT_JOBS + 1))
     if [[ "$pending_device_count" -eq 8 ]]; then
@@ -853,6 +882,7 @@ load_scheduler() {
     local scheduler_core="$scheduler_dir/_core.sh"
     local scheduler_module path
     local priority_module="$scheduler_dir/_priority.sh"
+    local caps_module="$scheduler_dir/_runtime_caps.sh"
 
     # A mode is an identifier, never a path. The leading-underscore core file
     # therefore cannot be selected, while adding a policy no longer requires a
@@ -867,7 +897,7 @@ load_scheduler() {
         echo "error: scheduler module directory is missing or unsafe: $scheduler_dir" >&2
         return 1
     fi
-    for path in "$priority_module" "$scheduler_core" "$scheduler_module"; do
+    for path in "$caps_module" "$priority_module" "$scheduler_core" "$scheduler_module"; do
         if [[ -L "$path" || ! -f "$path" ]]; then
             echo "error: unsupported SCHEDULER_MODE '$SCHEDULER_MODE'" >&2
             return 1
@@ -883,7 +913,7 @@ load_scheduler() {
             echo "error: scheduler module and its parent must be root-owned and not group/world-writable" >&2
             return 1
         fi
-        for path in "$priority_module" "$scheduler_core" "$scheduler_module"; do
+        for path in "$caps_module" "$priority_module" "$scheduler_core" "$scheduler_module"; do
             if [[ "$(stat -c %u "$path")" -ne 0 ||
                   $((8#$(stat -c %a "$path") & 8#022)) -ne 0 ]]; then
                 echo "error: scheduler module and its parent must be root-owned and not group/world-writable" >&2
@@ -892,6 +922,11 @@ load_scheduler() {
         done
     fi
 
+    source "$caps_module" || return 1
+    parse_user_runtime_caps "${MAX_TIME_HARD_CAP_BY_USER:-}" || {
+        echo "error: invalid MAX_TIME_HARD_CAP_BY_USER" >&2
+        return 1
+    }
     unset SCHEDULER_CORE_API_VERSION
     # shellcheck source=schedulers/_core.sh
     source "$scheduler_core" || return 1

@@ -44,7 +44,7 @@ unset PTOAS_BASE
 PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
-unset DEVICE_GROUPS PRIORITY_AGING_SECONDS
+unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER
 if [ -f "$CONF_FILE" ]; then
     source "$CONF_FILE"
 fi
@@ -2225,17 +2225,37 @@ priority_cmd() {
     esac
 }
 
+format_runtime_cap() {
+    local seconds=$1
+    if (( 10#$seconds == 0 )); then
+        printf '不限时'
+    elif (( 10#$seconds % 60 == 0 )); then
+        printf '%d 分钟' "$((10#$seconds / 60))"
+    else
+        printf '%d 秒' "$((10#$seconds))"
+    fi
+}
+
 show_queue_config() {
     local seconds="${MAX_TIME_HARD_CAP:-0}" policy="${SCHEDULER_MODE:-backfill}"
+    local entry separator=""
     echo "${C_BOLD}=== 配置 ===${C_RESET}"
-    if [[ ! "$seconds" =~ ^[0-9]+$ ]]; then
-        echo '运行时长上限配置无效'
-    elif (( 10#$seconds == 0 )); then
-        echo '本机未设运行时长上限'
-    elif (( 10#$seconds % 60 == 0 )); then
-        printf '每个任务最多运行 %d 分钟\n' "$((10#$seconds / 60))"
+    if [[ "$seconds" =~ ^[0-9]+$ ]]; then
+        printf '默认运行时长上限：%s\n' "$(format_runtime_cap "$seconds")"
     else
-        printf '每个任务最多运行 %s 秒\n' "$seconds"
+        echo '运行时长上限配置无效'
+    fi
+    if [[ -n "${MAX_TIME_HARD_CAP_BY_USER:-}" ]]; then
+        if source "$SCRIPT_DIR/schedulers/_runtime_caps.sh" && parse_user_runtime_caps "$MAX_TIME_HARD_CAP_BY_USER"; then
+            printf '例外用户：'
+            for entry in "${USER_RUNTIME_CAPS[@]}"; do
+                printf '%s%s（%s）' "$separator" "${entry%%=*}" "$(format_runtime_cap "${entry#*=}")"
+                separator='、'
+            done
+            printf '\n'
+        else
+            echo '例外用户配置无效'
+        fi
     fi
     case "$policy" in
         backfill) policy="回填调度" ;;
