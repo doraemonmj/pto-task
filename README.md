@@ -172,6 +172,7 @@ credentials in it. The software does not store or print credentials.
 | `MAX_CONCURRENT_8_CARD_TASKS` | `0` | Optional per-host limit for exactly eight-card jobs; `0` disables it |
 | `PRIORITY_AGING_SECONDS` | `1800` | Wait after which an ordinary task joins the priority head bucket; `0` disables priority ordering |
 | `MAX_TIME_HARD_CAP` | `0` | Server maximum task duration; `0` means unlimited |
+| `MAX_TIME_HARD_CAP_BY_USER` | empty | Per-owner caps in seconds, e.g. `"alice=3600,bob=0"`. Listed publicly by `--list`; reload with SIGHUP for subsequent starts. |
 | `KILL_GRACE` | `5` | Seconds from SIGTERM to SIGKILL |
 | `PTOAS_BASE` | `/usr/local/ptoas` | Default root containing installed PTOAS versions; submitter environment takes precedence |
 | `TASK_EXECUTION_MODE` | `HwHiAiUser` | Task identity: submitter with NPU group, or `root` |

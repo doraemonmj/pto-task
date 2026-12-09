@@ -44,6 +44,7 @@ grep -Fq "export GCC15_ROOT=''" <<< "$installed_pypto_exports"
 [[ -f "$INSTALL_ROOT/app/schedulers/pool_aware_reservation.sh" ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers")" == 755 ]]
 [[ -f "$INSTALL_ROOT/app/schedulers/_priority.sh" ]]
+[[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_runtime_caps.sh")" == 644 ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_core.sh")" == 644 ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_priority.sh")" == 644 ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/backfill.sh")" == 644 ]]

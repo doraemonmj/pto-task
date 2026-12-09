@@ -19,6 +19,8 @@ mkdir -p "$TEST_ROOT/config" "$LOGS_DIR" "$STATE_DIR"/{pending,running,done,kill
 cat > "$TEST_ROOT/config/taskqueue.conf" <<EOF
 STATE_DIR="$STATE_DIR"
 LOGS_DIR="$LOGS_DIR"
+MAX_TIME_HARD_CAP=180
+MAX_TIME_HARD_CAP_BY_USER="alice=3600,bob=0"
 EOF
 # Queue time is bounded and a timed-out pending task is canceled with its env.
 queue_id=task_20260101_000001_1
@@ -35,6 +37,8 @@ EXIT_CODE=0
 EOF
 submitter_tag="[user=$(id -un)]"
 TASKQUEUE_CONF="$TEST_ROOT/config/taskqueue.conf" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
+grep -Fxq '默认运行时长上限：3 分钟' "$TEST_ROOT/list.out"
+grep -Fxq '例外用户：alice（60 分钟）、bob（不限时）' "$TEST_ROOT/list.out"
 grep -F "$queue_id" "$TEST_ROOT/list.out" | grep -Fq "$submitter_tag"
 grep -F "$listed_running" "$TEST_ROOT/list.out" | grep -Fq '[user=sample-user]'
 grep -F "$done_id" "$TEST_ROOT/list.out" | grep -Eq '[[:space:]]18s[[:space:]]'
@@ -181,5 +185,59 @@ if grep -Fq '排队等待超时' "$TEST_ROOT/max-time.out"; then
     echo 'error: execution timeout was reported as queue timeout' >&2
     exit 1
 fi
+
+# A queued task gets its file owner's limit at dispatch. Use a short global
+# cap, and then grant that owner enough time to finish the very same workload.
+owner=$(id -un)
+source "$REPO_DIR/schedulers/_runtime_caps.sh"
+parse_user_runtime_caps 'alice=3600,bob=0'
+for invalid in 'alice=-1' 'alice=0,alice=3' 'alice=1,' 'alice=18446744073709551616'; do
+    if parse_user_runtime_caps "$invalid"; then echo "accepted invalid cap: $invalid" >&2; exit 1; fi
+    [[ "${USER_RUNTIME_CAPS[*]}" == 'alice=3600 bob=0' ]]
+done
+
+cp "$daemon_config" "$daemon_config.base"
+reload_caps() {
+    # Append the assignment verbatim to exercise whitespace and EOF handling.
+    cp "$daemon_config.base" "$daemon_config.new"
+    printf 'MAX_TIME_HARD_CAP=1\n%s' "$1" >> "$daemon_config.new"
+    mv "$daemon_config.new" "$daemon_config"
+    local reloads
+    reloads=$(grep -c 'config reloaded:' "$daemon_logs/taskqueue.log" || true)
+    kill -HUP "$DAEMON_PID"
+    for ((i=0; i<50; i++)); do
+        if (( $(grep -c 'config reloaded:' "$daemon_logs/taskqueue.log" || true) > reloads )); then return 0; fi
+        sleep .1
+    done
+    return 1
+}
+cap_test() {
+    TASKQUEUE_CONF="$daemon_config" timeout 12 bash "$REPO_DIR/task-submit.sh" \
+        --no-device --max-time "$1" --run 'sleep 2' > "$TEST_ROOT/cap.out" 2>&1
+}
+reload_caps "  MAX_TIME_HARD_CAP_BY_USER='$owner=5'"$'\n'
+cap_test 0
+grep -Fq '(max_time=5s)' "$daemon_logs/taskqueue.log"
+TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
+grep -Fxq "例外用户：$owner（5 秒）" "$TEST_ROOT/list.out"
+
+# Invalid overrides retain the last valid caps, while the independent runtime
+# device whitelist must still pick up a removal in the same SIGHUP.
+printf '1\n' > "$daemon_state/available_devices"
+reload_caps "MAX_TIME_HARD_CAP_BY_USER='$owner=0,$owner=1'"
+grep -Fq 'invalid MAX_TIME_HARD_CAP_BY_USER' "$daemon_logs/taskqueue.log"
+grep -Fq 'loaded runtime devices: 1' "$daemon_logs/taskqueue.log"
+cap_test 0
+[[ $(grep -Fc '(max_time=5s)' "$daemon_logs/taskqueue.log") -eq 2 ]]
+
+# The final assignment is valid shell configuration without a trailing LF.
+reload_caps "MAX_TIME_HARD_CAP_BY_USER='$owner=0'"
+cap_test 0
+grep -Fq '(max_time=0s)' "$daemon_logs/taskqueue.log"
+TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
+grep -Fxq "例外用户：$owner（不限时）" "$TEST_ROOT/list.out"
+reload_caps ""
+if cap_test 18446744073709551616; then echo 'expected host cap to expire' >&2; exit 1; fi
+grep -Fq '任务超时 (1s)' "$TEST_ROOT/cap.out"
 
 echo 'queue timeout tests passed'
