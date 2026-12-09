@@ -556,6 +556,8 @@ scheduler_claim_pending() (
         { exec 8<"$barrier"; } 2>/dev/null && flock -sn 8 && [[ -f "$barrier" ]] || return 1
     fi
     { exec 9<"$task_file"; } 2>/dev/null && flock -sn 9 || return 1
+    # A kill request can arrive after process_kills and before this claim.
+    if [[ -n "${KILL_DIR:-}" && -f "$KILL_DIR/$task_id" ]]; then return 1; fi
     mv -- "$task_file" "$RUNNING_DIR/$task_id" 2>/dev/null || return 1
     if [[ -f "${task_file}.env" ]] && ! mv -- "${task_file}.env" "$RUNNING_DIR/${task_id}.env"; then
         parse_task_file "$RUNNING_DIR/$task_id"

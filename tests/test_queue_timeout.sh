@@ -64,6 +64,10 @@ mkdir -p "$race_bin"
 touch "$STATE_DIR/pending/$race_id" "$STATE_DIR/pending/$race_id.env"
 cat > "$race_bin/rm" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == -f && "${2:-}" == "${DENIED_PENDING:-}" ]]; then
+    echo 'rm: Operation not permitted' >&2
+    exit 1
+fi
 if [[ "$1" == -f && "${2:-}" == "$RACE_PENDING" ]]; then
     mv "$RACE_PENDING" "$RACE_RUNNING"
 fi
@@ -87,6 +91,38 @@ wait "$transition_pid"
     echo 'error: daemon claim lost the environment snapshot' >&2
     exit 1
 }
+
+# A failed pending removal must retain both files and report the actual error.
+kill_id=task_20260101_000005_5
+pending="$STATE_DIR/pending/$kill_id"
+touch "$pending" "$pending.env"
+kill_test=(env TASKQUEUE_CONF="$TEST_ROOT/config/taskqueue.conf" PATH="$race_bin:$PATH")
+if "${kill_test[@]}" DENIED_PENDING="$pending" bash "$REPO_DIR/task-submit.sh" --kill "$kill_id" \
+    > "$TEST_ROOT/kill.out" 2>&1; then
+    echo 'error: --kill succeeded after a denied removal' >&2
+    exit 1
+fi
+grep -Fq 'Operation not permitted' "$TEST_ROOT/kill.out"
+grep -Fq "无法取消排队任务: $kill_id" "$TEST_ROOT/kill.out"
+if grep -Fq '任务不存在' "$TEST_ROOT/kill.out"; then exit 1; fi
+[[ -f "$pending" && -f "$pending.env" && ! -e "$STATE_DIR/kill/$kill_id" ]]
+
+# A kill marker published between the daemon's kill scan and claim prevents launch.
+(
+    source "$REPO_DIR/schedulers/_core.sh"
+    KILL_DIR="$STATE_DIR/kill"
+    RUNNING_DIR="$STATE_DIR/running"
+    touch "$KILL_DIR/$kill_id"
+    if scheduler_claim_pending "$pending" "$kill_id"; then exit 1; fi
+    [[ -f "$pending" && -f "$pending.env" && ! -e "$RUNNING_DIR/$kill_id" ]]
+    rm "$KILL_DIR/$kill_id"
+)
+
+# An older daemon can finish the task during that same removal attempt.
+"${kill_test[@]}" RACE_PENDING="$pending" RACE_RUNNING="$STATE_DIR/done/$kill_id" \
+    bash "$REPO_DIR/task-submit.sh" --kill "$kill_id" > "$TEST_ROOT/kill.out" 2>&1
+grep -Fq '任务已完成，无需终止' "$TEST_ROOT/kill.out"
+[[ ! -e "$STATE_DIR/kill/$kill_id" ]]
 
 # A queued task starts before its queue deadline, then runs beyond that deadline.
 running_id=task_20260101_000002_2
@@ -170,6 +206,34 @@ QUEUE_TIMEOUT_CONFIG="$daemon_config" TASKQUEUE_ALLOW_USER=1 \
 TASKQUEUE_CONF="$daemon_config" PATH="$fake_bin:$PATH" \
     bash "$REPO_DIR/task-daemon.sh" &
 DAEMON_PID=$!
+touch "$daemon_state/maintenance"
+daemon_kill_id=task_20260101_000006_6
+daemon_pending="$daemon_state/pending/$daemon_kill_id"
+touch "$daemon_pending" "$daemon_pending.env"
+# The shared kill directory accepts task IDs only, never metadata suffixes.
+touch "$daemon_state/kill/$daemon_kill_id.env"
+for ((i=0; i<100; i++)); do
+    [[ -e "$daemon_state/kill/$daemon_kill_id.env" ]] || break
+    sleep .05
+done
+[[ ! -e "$daemon_state/kill/$daemon_kill_id.env" && -f "$daemon_pending.env" ]]
+if (( EUID == 0 )) && command -v setpriv >/dev/null && id nobody >/dev/null 2>&1; then
+    # Run the public client without access to the private source checkout.
+    chmod 755 "$TEST_ROOT"
+    cp "$REPO_DIR/task-submit.sh" "$daemon_root/client.sh"
+    TASKQUEUE_CONF="$daemon_config" setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups \
+        bash "$daemon_root/client.sh" --kill "$daemon_kill_id" > "$TEST_ROOT/foreign-kill.out"
+    grep -Fq "已取消 (pending): $daemon_kill_id" "$TEST_ROOT/foreign-kill.out"
+else
+    touch "$daemon_state/kill/$daemon_kill_id"
+fi
+for ((i=0; i<100; i++)); do
+    [[ -e "$daemon_state/kill/$daemon_kill_id" ]] || break
+    sleep .05
+done
+[[ ! -e "$daemon_state/kill/$daemon_kill_id" && ! -e "$daemon_pending" && ! -e "$daemon_pending.env" ]]
+[[ ! -e "$daemon_state/running/$daemon_kill_id" && ! -e "$daemon_logs/$daemon_kill_id.log" ]]
+rm "$daemon_state/maintenance"
 set +e
 timeout 10 env TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" \
     --timeout 1 --max-time 1 --run 'sleep 3' > "$TEST_ROOT/max-time.out" 2>&1

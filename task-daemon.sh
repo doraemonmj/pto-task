@@ -1204,7 +1204,21 @@ process_kills() {
     for kill_file in "$KILL_DIR"/task_*; do
         [ -f "$kill_file" ] || continue
         local task_id
-        task_id=$(basename "$kill_file")
+        task_id=${kill_file##*/}
+        if [[ ! "$task_id" =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ ]]; then
+            rm -f -- "$kill_file"
+            continue
+        fi
+
+        # Dispatch and this handler run serially in the daemon. If dispatch
+        # won the race, the running-task path below retains the marker.
+        if [[ -f "$PENDING_DIR/$task_id" ]]; then
+            # Keep both the task and the request visible until cleanup succeeds.
+            rm -f -- "$PENDING_DIR/$task_id.env" && rm -f -- "$PENDING_DIR/$task_id" || continue
+            rm -f -- "$kill_file"
+            log "kill: cancelled pending $task_id"
+            continue
+        fi
 
         if [ ! -f "$RUNNING_DIR/$task_id" ]; then
             rm -f "$kill_file"

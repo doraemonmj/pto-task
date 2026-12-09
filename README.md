@@ -96,7 +96,7 @@ pto-task --status <task-id>
 task-submit --log <task-id>
 task-submit --wait <task-id>
 task-submit --cancel <task-id>
-task-submit --kill <task-id>
+task-submit --kill <task-id>       # Any queue user can stop a pending or running task.
 pto-task --stats --days 7
 task-submit --devices status
 ```

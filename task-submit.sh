@@ -218,7 +218,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   sudo task-submit --priority grant <user> [--days N]  授权优先排队（默认/最多 14 天）
   sudo task-submit --priority revoke <user>    立即撤销授权
   task-submit --cancel <task-id>               取消尚未执行的任务
-  task-submit --kill <task-id>                 终止运行中的任务
+  task-submit --kill <task-id>                 取消排队任务或终止运行任务（含其他用户）
   task-submit --clean [--days N]               清理 N 天前的过期任务（默认 1，含 done 和 pending）
   task-submit --maintenance [on|off|status]    维护模式管理
   task-submit --find <子串>                     按完整命令匹配，只输出 task-id（供脚本/CI 用）
@@ -1562,13 +1562,16 @@ show_log() {
 remove_pending_task() (
     local task_id=$1
     [[ -f "$PENDING_DIR/$task_id" ]] || return 2
-    { exec 9<"$PENDING_DIR/$task_id"; } 2>/dev/null || return 2
+    { exec 9<"$PENDING_DIR/$task_id"; } 2>/dev/null || {
+        [[ -f "$PENDING_DIR/$task_id" ]] || return 2
+        return 1
+    }
     flock -x 9 || return 1
     [[ -f "$PENDING_DIR/$task_id" ]] || return 2
     rm -f "$PENDING_DIR/$task_id" || return 1
     # Older daemons do not take this lock. Preserve their claimed snapshot.
     [[ ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]] || return 2
-    rm -f "$PENDING_DIR/${task_id}.env"
+    rm -f "$PENDING_DIR/${task_id}.env" || return 1
 )
 
 # 等待任务完成，输出日志
@@ -1765,28 +1768,49 @@ kill_task() {
     local task_id="$1"
     validate_task_id "$task_id"
 
+    local pending="$PENDING_DIR/$task_id" marker="$KILL_DIR/$task_id"
+    # Owners can still cancel immediately, even while the daemon is offline.
+    if [[ -O "$pending" ]]; then
+        if remove_pending_task "$task_id"; then
+            echo "${C_GREEN}已取消 (pending): $task_id${C_RESET}"
+            return 0
+        elif [[ $? != 2 ]]; then
+            echo "${C_RED}无法取消排队任务: $task_id${C_RESET}" >&2
+            return 1
+        fi
+    fi
+
+    if [[ ! -f "$pending" && ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]]; then
+        echo "${C_RED}任务不存在: $task_id${C_RESET}" >&2
+        return 1
+    fi
     if [[ -f "$DONE_DIR/$task_id" ]]; then
         echo "${C_DIM}任务已完成，无需终止${C_RESET}" >&2
         return 0
     fi
 
-    if remove_pending_task "$task_id"; then
-        echo "${C_GREEN}已取消 (pending): $task_id${C_RESET}"
-        return 0
+    # A concurrent caller may already own the marker in this sticky directory.
+    # O_EXCL creates an empty marker without following or refreshing an existing one.
+    if [[ ! -f "$marker" ]] && ! dd of="$marker" count=0 conv=excl status=none </dev/null 2>/dev/null &&
+       [[ ! -f "$marker" ]]; then
+        echo "${C_RED}无法发送终止请求: $task_id${C_RESET}" >&2
+        return 1
     fi
-
-    if [[ ! -f "$RUNNING_DIR/$task_id" ]]; then
-        echo "${C_RED}任务不存在: $task_id${C_RESET}" >&2
-        exit 1
-    fi
-
-    touch "$KILL_DIR/$task_id"
     echo "${C_YELLOW}已发送终止请求: $task_id，等待确认...${C_RESET}"
     local w=0
     while [[ $w -lt 5 ]]; do
         if [[ -f "$DONE_DIR/$task_id" ]]; then
             echo "${C_GREEN}任务已终止${C_RESET}"
             return 0
+        fi
+        if [[ ! -e "$marker" ]]; then
+            if [[ -f "$pending" ]]; then
+                echo "${C_RED}终止请求未生效，任务仍在排队: $task_id${C_RESET}" >&2
+                return 1
+            elif [[ ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]]; then
+                echo "${C_GREEN}已取消 (pending): $task_id${C_RESET}"
+                return 0
+            fi
         fi
         sleep 1
         w=$((w + 1))

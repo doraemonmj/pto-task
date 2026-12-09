@@ -295,7 +295,7 @@ DEVICE_GROUP_AFFINITY=1
 
 ```bash
 task-submit --cancel <task-id>      # 取消排队中的任务
-task-submit --kill <task-id>        # 终止运行中的任务（Ctrl+C 同样可以）
+task-submit --kill <task-id>        # 任何队列用户均可取消排队任务或终止运行任务，包括他人的任务
 task-submit --clean                 # 清理 1 天前完成的任务
 task-submit --clean --days 7        # 清理 7 天前完成的任务
 ```
