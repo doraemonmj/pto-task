@@ -6,6 +6,10 @@ The installer creates this file automatically when it is missing:
 /home/pypto-tools/pto-task/config/taskqueue.conf
 ```
 
+The administrator-owned [submit-limits.toml](submit-limits.toml) beside this
+file controls per-user submission rates and pending counts. Limits start off.
+See [the configuration guide](../GUIDE_ZH.md#提交限流) for examples.
+
 It also creates `pypto-env.conf` in the same directory. That file configures
 the paths reported and exported by `pypto-setup`; like `taskqueue.conf`, it is
 host-local and preserved across updates. Users can override it with exported

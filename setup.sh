@@ -101,6 +101,7 @@ LOGS_DIR="$TOOL_ROOT/logs"
 TMP_DIR="$TOOL_ROOT/tmp"
 UPDATE_DIR="$TOOL_ROOT/update"
 CONFIG_FILE="$CONFIG_DIR/taskqueue.conf"
+SUBMIT_LIMITS_FILE="$CONFIG_DIR/submit-limits.toml"
 REPO_UPDATE_CONFIG="$CONFIG_DIR/repo-auto-update.env"
 PYPTO_CONFIG_FILE="$CONFIG_DIR/pypto-env.conf"
 LEGACY_CONFIG_FILE="/etc/taskqueue.conf"
@@ -448,7 +449,24 @@ if [[ "$(id -u)" -eq 0 ]]; then
     chmod go-w "$TOOL_ROOT" "$APP_DIR" "$SCHEDULER_APP_DIR" "$APP_LIB_DIR" \
         "$REPO_UPDATE_MODULE_DIR" "$CONFIG_DIR" "$LOGS_DIR" "$TMP_DIR" "$UPDATE_DIR"
 fi
+
+if [[ "$INIT_CONFIG" == true && ! -e "$SUBMIT_LIMITS_FILE" && ! -L "$SUBMIT_LIMITS_FILE" ]]; then
+    install_app_file "$SCRIPT_DIR/config/submit-limits.toml" "$SUBMIT_LIMITS_FILE" 644
+fi
+if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
+    if [[ -L "$SUBMIT_LIMITS_FILE" || ! -f "$SUBMIT_LIMITS_FILE" ||
+          "$(stat -c %u "$SUBMIT_LIMITS_FILE")" != "$(id -u)" ||
+          "$(stat -c %h "$SUBMIT_LIMITS_FILE")" != 1 ||
+          $((8#$(stat -c %a "$SUBMIT_LIMITS_FILE") & 8#022)) -ne 0 ]]; then
+        echo "error: unsafe submission policy: $SUBMIT_LIMITS_FILE" >&2
+        exit 1
+    fi
+    # Public CLI policy: repair restrictive umasks only after validating the file.
+    chmod 0644 "$SUBMIT_LIMITS_FILE"
+fi
+
 install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
+install_app_file "$SCRIPT_DIR/submit_limits.py" "$APP_DIR/submit_limits.py" 644
 install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
 install_app_file "$SCRIPT_DIR/pypto-setup.sh" "$APP_DIR/pypto-setup" 755
 # Install the shared core after the library it sources, then policies, and
