@@ -65,6 +65,11 @@ if [[ -z "$STATE_DIR" ]]; then
 fi
 LOGS_DIR="${LOGS_DIR:-${STATE_DIR%/state}/logs}"
 PENDING_DIR="$STATE_DIR/pending"
+# An installed client's host policy cannot be redirected by TASKQUEUE_CONF.
+SUBMIT_LIMITS_FILE="$(dirname "$CONF_FILE")/submit-limits.toml"
+if [[ -f "$SCRIPT_DIR/../config/taskqueue.conf" ]]; then
+    SUBMIT_LIMITS_FILE="$SCRIPT_DIR/../config/submit-limits.toml"
+fi
 RUNNING_DIR="$STATE_DIR/running"
 DONE_DIR="$STATE_DIR/done"
 KILL_DIR="$STATE_DIR/kill"
@@ -213,7 +218,8 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   时长不超过 30 秒的任务。采样仅供参考，不参与调度和权威卡时统计。
 
 管理:
-  task-submit --list                           列出所有任务
+  task-submit --list                           列出所有任务、全局提交限流和用户例外
+  超过提交频率或排队数量上限时返回 75，不入队；--run 也不会进入等待。
   task-submit --priority [list]                查看优先排队授权及剩余时间
   sudo task-submit --priority grant <user> [--days N]  授权优先排队（默认/最多 14 天）
   sudo task-submit --priority revoke <user>    立即撤销授权
@@ -1376,6 +1382,15 @@ resolve_ptoas() {
     EXTRA_ENVS+=("PATH=$ptoas_dir:$ptoas_dir/bin:$PATH")
 }
 
+# Use the host interpreter even inside a project virtualenv or a reduced PATH.
+# Keep the same policy and interpreter for submission and --list.
+run_submit_limits() {
+    local action=$1 python
+    shift
+    python=$(command -p -v python3) || python=python3
+    "$python" -I "$SCRIPT_DIR/submit_limits.py" "$action" "$SUBMIT_LIMITS_FILE" "$@"
+}
+
 # 提交任务
 submit_task() {
     local cmd="$1"
@@ -1387,7 +1402,7 @@ submit_task() {
         exit 1
     }
     flock -s 8 || exit 1
-    check_maintenance
+    check_maintenance >&2
 
     # 危险命令在提交侧拦截
     if ! check_command "$cmd"; then
@@ -1515,7 +1530,13 @@ EOF
 
     # 先发布私有环境快照，最后原子发布 task_* 文件；daemon 只会看到完整任务，
     # 不会在环境快照尚未写完时提前接管。
-    if ! mv "$env_snapshot" "$PENDING_DIR/${task_id}.env" || ! mv "$task_file_tmp" "$task_file"; then
+    if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
+        run_submit_limits submit "$STATE_DIR" "$task_id" || {
+            local rc=$?
+            rm -f -- "$env_snapshot" "$task_file_tmp"
+            return "$rc"
+        }
+    elif ! mv "$env_snapshot" "$PENDING_DIR/${task_id}.env" || ! mv "$task_file_tmp" "$task_file"; then
         rm -f "$env_snapshot" "$task_file_tmp" "$PENDING_DIR/${task_id}.env"
         echo "${C_RED}错误: 无法发布任务文件${C_RESET}" >&2
         exit 1
@@ -2285,7 +2306,13 @@ show_queue_config() {
         backfill) policy="回填调度" ;;
         pool_aware_reservation) policy="卡池预约调度" ;;
     esac
-    printf '当前策略：%s\n\n' "$policy"
+    printf '当前策略：%s\n' "$policy"
+    if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
+        run_submit_limits show || echo '全局提交限流：配置异常'
+    else
+        echo '全局提交限流：关闭'
+    fi
+    echo
 }
 
 # 列出任务（增强版）
@@ -2521,7 +2548,7 @@ case "${1:-}" in
             exit 1
         fi
         resolve_ptoas
-        task_id=$(submit_task "$1")
+        task_id=$(submit_task "$1") || exit $?
         show_eight_card_policy_notice "$(build_device_request)"
         if [[ "$RUN_MODE" == "true" ]]; then
             echo "${C_DIM}任务已提交: $task_id (断开后可用 task-submit --wait $task_id 重连)${C_RESET}" >&2
