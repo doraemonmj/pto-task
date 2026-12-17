@@ -75,6 +75,7 @@ class SubmitLimitsTests(unittest.TestCase):
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\n")
         subprocess.run(self.install, check=True, stdout=subprocess.DEVNULL, env=self.install_env)
         self.assertIn("全局排队数量上限：1 个", self.cli("--list").stdout)
+        self.env["GITHUB_ACTIONS"] = "true"
         rejected = self.cli("--run", "true", code=75)
         self.assertEqual(rejected.stdout, "")
         self.assertIn("排队数量已达上限", rejected.stderr)
