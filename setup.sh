@@ -467,7 +467,7 @@ fi
 
 install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
 # Install dependencies before replacing the isolated Python entry points.
-for module in task_staging staging_store staging_worker staging_scheduler staging submit_limits; do
+for module in task_staging staging_store task_history staging_worker staging_scheduler staging submit_limits; do
     install_app_file "$SCRIPT_DIR/$module.py" "$APP_DIR/$module.py" 644
 done
 install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
@@ -531,6 +531,10 @@ write_app_file "$APP_DIR/pto-task.service" 644 "$rendered_service"$'\n'
 rendered_usage_service="$(sed "s|/home/pypto-tools/pto-task/app|$APP_DIR|g" "$SCRIPT_DIR/pto-task-usage-sampler.service")"
 write_app_file "$APP_DIR/pto-task-usage-sampler.service" 644 "$rendered_usage_service"$'\n'
 install_app_file "$SCRIPT_DIR/pto-task-usage-sampler.timer" "$APP_DIR/pto-task-usage-sampler.timer" 644
+for unit in pto-task-clean.{service,timer}; do
+    rendered="$(sed "s|/home/pypto-tools/pto-task|$TOOL_ROOT|g" "$SCRIPT_DIR/$unit")"
+    write_app_file "$APP_DIR/$unit" 644 "$rendered"$'\n'
+done
 rendered_clean_cron="$(sed "s|/usr/local/bin/task-submit|$BIN_DIR/task-submit|g" "$SCRIPT_DIR/pto-task-clean.cron")"
 write_app_file "$APP_DIR/pto-task-clean.cron" 644 "$rendered_clean_cron"$'\n'
 # The administrator already chose to execute this checkout as root, so trust
@@ -729,6 +733,7 @@ else
 fi
 services_started=false
 if [[ -f "$CONFIG_FILE" && "$(id -u)" -eq 0 ]]; then
+    auto_clean="$(bash -c 'source "$1"; printf "%s" "${AUTO_CLEAN_ENABLED:-true}"' _ "$CONFIG_FILE")"
     usage_sampling_enabled="$(bash -c 'source "$1"; printf "%s" "${USAGE_SAMPLING_ENABLED:-false}"' _ "$CONFIG_FILE")"
     usage_report_enabled="$(bash -c 'source "$1"; printf "%s" "${USAGE_REPORT_ENABLED:-false}"' _ "$CONFIG_FILE")"
     usage_monitor_enabled="$(bash -c 'source "$1"; printf "%s" "${USAGE_MONITOR_ENABLED:-true}"' _ "$CONFIG_FILE")"
@@ -802,7 +807,25 @@ if [[ -f "$CONFIG_FILE" && "$(id -u)" -eq 0 ]]; then
             done
             ;;
     esac
+    # A site-managed cron entry may explicitly choose another schedule or TTL.
+    if grep -qsE '^[^#]*[[:space:]/](task-submit|pto-task)[[:space:]]+(--days[[:space:]]+[^#[:space:]]+[[:space:]]+)?--clean([[:space:];|&]|$)' \
+            /etc/crontab /etc/cron.d/* /var/spool/cron/{root,crontabs/root}; then
+        auto_clean=false
+        printf 'Keeping existing task cleanup cron schedule.\n'
+    fi
+    case "$auto_clean" in
+        1|true|TRUE|yes|YES|on|ON)
+            for unit in pto-task-clean.{service,timer}; do
+                write_app_file "/etc/systemd/system/$unit" 644 "$(cat "$APP_DIR/$unit")"$'\n'
+            done ;;
+        *) systemctl disable --now pto-task-clean.timer >/dev/null 2>&1 || true ;;
+    esac
     systemctl daemon-reload
+    case "$auto_clean" in
+        1|true|TRUE|yes|YES|on|ON)
+            systemctl enable --now pto-task-clean.timer
+            services_started=true ;;
+    esac
     if [[ "$ENABLE_AUTO_UPDATE" == true ]]; then
         systemctl enable --now pto-task-auto-update.timer
         installed_update_service="$(readlink -f /etc/systemd/system/pto-task-auto-update.service 2>/dev/null || true)"

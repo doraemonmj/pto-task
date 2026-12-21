@@ -288,6 +288,29 @@ When adding a parent phase, update `TRANSITIONS`, its handler in `advance`,
 and the reservation accounting in `tick`. Check restart and cancellation at
 the new boundary with `tests/test_staging*.py`.
 
+### Task history and retention
+
+Root setup enables `pto-task-clean.timer` at 03:17 local time daily with catch-up
+after downtime. An existing administrator cleanup cron takes precedence. Set
+`AUTO_CLEAN_ENABLED=false` before setup to manage scheduling externally.
+Set `TASK_RETENTION_DAYS` in `config/taskqueue.conf` to change the default of
+seven days. `sudo task-submit --clean --days N` overrides it for one run.
+Zero removes all eligible completed tasks immediately.
+
+Cleanup moves previous days’ completed results and logs to
+`state/archive/YYYYMMDD/` on the same filesystem. The task ID determines the
+directory. Retention uses the publication time of the final result in 24-hour
+intervals, including for jobs that cross midnight. A staged job stays together
+until its parent finishes. Expiration removes matching logs, results and empty
+day directories. Pending and running work stays in place. Failed accounting
+leaves the task available for a retry. The independent usage sampling retention
+is unchanged.
+
+`--list` shows up to 20 local completions without scanning archives.
+`--status`, `--wait` and `--log` resolve archived IDs directly. Use
+`systemctl list-timers pto-task-clean.timer` to see the next run and
+`journalctl -u pto-task-clean.service` for results.
+
 ### Priority queue
 
 An administrator can give a user time-limited head-of-queue ordering:

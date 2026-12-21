@@ -9,6 +9,10 @@ bash "$REPO_DIR/setup.sh" --no-init-config --tools-root "$test_root/tools" \
     --bin-dir "$test_root/bin" --sbin-dir "$test_root/sbin" > "$test_root/setup.log"
 installed="$test_root/tools/pto-task"
 test -x "$installed/app/usage_monitor.py"
+test -f "$installed/app/task_history.py"
+grep -Fxq "ExecStart=$installed/app/task-submit --clean" "$installed/app/pto-task-clean.service"
+grep -Fxq 'Persistent=true' "$installed/app/pto-task-clean.timer"
+grep -Fxq 'OnCalendar=*-*-* 03:17:00' "$installed/app/pto-task-clean.timer"
 test -f "$installed/app/pto-task-usage-monitor.timer"
 printf 'STATE_DIR="%s/state"\n' "$installed" > "$installed/config/taskqueue.conf"
 python3 - "$installed" <<'PY'

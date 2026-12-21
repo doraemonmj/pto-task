@@ -361,9 +361,26 @@ DEVICE_GROUP_AFFINITY=1
 ```bash
 task-submit --cancel <task-id>      # 取消排队中的任务
 task-submit --kill <task-id>        # 任何队列用户均可取消排队任务或终止运行任务，包括他人的任务
-task-submit --clean                 # 清理 1 天前完成的任务
-task-submit --clean --days 7        # 清理 7 天前完成的任务
+sudo task-submit --clean            # 归档并清理，默认保留 7 天
+sudo task-submit --clean --days 3   # 仅本次保留 3 天
 ```
+
+### 每日归档和清理
+
+root 安装默认启用 `pto-task-clean.timer`，按服务器本地时间每天 03:17 运行，错过后开机补跑。
+在 `config/taskqueue.conf` 中设置 `TASK_RETENTION_DAYS=7` 可调整保留天数，下一次清理生效。
+`--days N` 只覆盖本次运行。设为 0 会立即删除已完成任务及其日志。
+若主机已有管理员设置的清理 cron，安装时保留该计划，避免重复执行。
+使用其他外部计划时可在安装前设 `AUTO_CLEAN_ENABLED=false`。
+
+- 早于本地今天零点完成的记录及日志移入 `state/archive/YYYYMMDD/`。
+  目录日期取任务 ID 中的提交日期，过期按完成记录发布时间计算，每天按 24 小时计。
+  日志和状态目录应位于同一文件系统。跨盘移动失败时保留原件并报错。
+- `--list` 仅列当前目录最近 20 条完成记录。归档后仍可按 ID 使用 `--status`、`--log` 和 `--wait`。
+- 过期清理覆盖当前及归档记录、对应日志、过期孤立任务日志和空日期目录。
+  不清理排队或运行中的任务。父子任务在父任务结束后统一处理。用量入账失败时保留记录供重试。
+- 用 `systemctl list-timers pto-task-clean.timer` 查看下次运行时间，
+  用 `journalctl -u pto-task-clean.service` 查看结果。
 
 ### 提交限流
 

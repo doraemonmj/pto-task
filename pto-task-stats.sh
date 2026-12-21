@@ -18,8 +18,15 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$days" =~ ^[0-9]+$ ]] || { echo '--days must be a non-negative integer' >&2; exit 2; }
 files=()
-for f in "$STATE_DIR/done"/task_* "$STATE_DIR/running"/task_* "$STATE_DIR/usage"/*.csv; do
-    [[ -f "$f" && -r "$f" && "$f" != *.env ]] && files+=("$f")
+for f in "$STATE_DIR/done"/task_* "$STATE_DIR/archive"/????????/task_* \
+         "$STATE_DIR/running"/task_* "$STATE_DIR/usage"/*.csv; do
+    if [[ ! -f "$f" && "$f" == "$STATE_DIR/done/task_"* ]]; then
+        id=${f##*/}
+        f="$STATE_DIR/archive/${id:5:8}/$id"
+    fi
+    [[ -f "$f" && ! -L "$f" && -r "$f" ]] || continue
+    [[ "${f##*/}" != task_*.* || "$f" == "$STATE_DIR/usage/"*.csv ]] || continue
+    [[ "$f" != *$'\n'* ]] && files+=("$f")
 done
 if [[ ${#files[@]} -eq 0 ]]; then
     echo '(无任务记录)'
@@ -28,7 +35,8 @@ fi
 now=$(date +%s)
 report_user="$(id -un)"
 [[ "$(id -u)" -eq 0 ]] && report_user=""
-awk -v now="$now" -v days="$days" -v report_user="$report_user" '
+# Stream filenames over stdin instead of passing a week of paths in argv.
+printf '%s\n' "${files[@]}" | awk -v state="$STATE_DIR" -v now="$now" -v days="$days" -v report_user="$report_user" '
 function epoch(s, p) { p=substr(s,1,19); gsub(/[-T:]/," ",p); return mktime(p) }
 function value() { return substr($0,index($0,"=")+1) }
 function flush( s,e,d,n,a) {
@@ -37,12 +45,42 @@ function flush( s,e,d,n,a) {
   if(days>0 && s<now-days*86400) s=now-days*86400; d=e-s; n=(dev==""||dev=="none")?0:split(dev,a,",")
   tasks[user]++; card[user]+=d*n; total+=d*n
 }
-BEGIN { print "NPU 使用统计" }
-FILENAME ~ /\/usage\// { split($0,a,","); if((report_user=="" || a[7]==report_user) && (a[1] >= now-days*86400 || days==0)) { util[a[7]]+=a[3]; samples[a[7]]++ }; next }
-FNR==1 { flush(); have=1; user="?"; submit=start=finish=dev="" }
-/^SUBMIT_USER=/ {user=value()} /^SUBMIT_TIME=/ {submit=value()} /^START_TIME=/ {start=value()} /^FINISH_TIME=/ {finish=value()} /^DEVICE=/ {dev=value()}
+BEGIN {
+  print "NPU 使用统计"
+  while ((getline path < "/dev/stdin") > 0) {
+    if (index(path,state "/usage/")==1) {
+      while ((getline < path)>0) {
+        split($0,a,",")
+        if ((report_user=="" || a[7]==report_user) && (a[1]>=now-days*86400 || days==0)) {
+          util[a[7]]+=a[3]; samples[a[7]]++
+        }
+      }
+      close(path); continue
+    }
+    id=path; sub(/^.*\//,"",id)
+    if (id in seen) continue
+    rc=(getline < path)
+    if (rc<0) {
+      close(path)
+      path=state "/archive/" substr(id,6,8) "/" id
+      rc=(getline < path)
+    }
+    if (rc<=0) { close(path); continue }
+    seen[id]=1
+    flush(); have=1; user="?"; submit=start=finish=dev=""
+    do {
+      if (/^SUBMIT_USER=/) user=value()
+      if (/^SUBMIT_TIME=/) submit=value()
+      if (/^START_TIME=/) start=value()
+      if (/^FINISH_TIME=/) finish=value()
+      if (/^DEVICE=/) dev=value()
+    } while ((getline < path)>0)
+    close(path)
+  }
+  close("/dev/stdin")
+}
 END { flush(); printf "总卡时: %.1f h\n\n", total/3600; printf "%-16s %6s %10s %10s %8s\n", "用户","任务","卡时(h)","利用率","采样"; for(u in tasks) printf "%-16s %6d %10.1f %9s %8s\n",u,tasks[u],card[u]/3600,(samples[u]?sprintf("%.0f%%",util[u]/samples[u]):"-"),(samples[u]?samples[u]:"-") }
-' "${files[@]}"
+'
 
 # This separate table includes new in-task probes; legacy CSV totals above remain readable.
 python3 -I "$APP_DIR/device_usage.py" stats "$STATE_DIR" "$days"

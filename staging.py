@@ -104,7 +104,9 @@ def stream_logs(store, task, j, offsets):
         if not tid or (task != job and tid != task):
             continue
         try:
-            with (store.logs / (tid + ".log")).open("rb") as f:
+            with store.read_history(
+                tid, store.logs / (tid + ".log"), ".log", lambda path: path.open("rb")
+            ) as f:
                 if tid not in offsets:
                     print(f"=== {'prepare' if tid == job else 'device'} {tid} ===", flush=True)
                 f.seek(offsets.get(tid, 0))
@@ -129,8 +131,8 @@ def follow(store, job, task, timeout, interactive):
     while True:
         j = store.read_job(job)
         stream_logs(store, task, j, offsets)
-        if task != job and (store.done / task).exists():
-            return int(fields(store.done / task)["EXIT_CODE"])
+        if task != job and store.result(task).exists():
+            return int(store.read_history(task, store.done / task, "", fields)["EXIT_CODE"])
         if j["phase"] == "DONE":
             print(f"=== {job} {j.get('reason', 'completed')} (exit={j['code']}) ===")
             return j["code"]
@@ -143,42 +145,6 @@ def follow(store, job, task, timeout, interactive):
                 cancel_pending(store, job, "device_queue_timeout")
                 timeout = 0
         time.sleep(0.1)
-
-
-def recent(store):
-    items = []
-    for folder in (store.history, store.done):
-        for path in folder.glob("task_*"):
-            if not ID.fullmatch(path.name) or (store.children / path.name).exists():
-                continue
-            try:
-                items.append((path.stat().st_mtime_ns, path))
-            except FileNotFoundError:
-                continue
-    for _, path in sorted(items, reverse=True)[:20]:
-        if path.parent == store.done:
-            print(path)
-        else:
-            j = json.loads(path.read_text())
-            print(
-                f"stage {j['id']} [user={j['user']}] child={j['child'] or '-'} "
-                f"exit={j['code']} {j.get('reason', '')} {j['command']}"
-            )
-
-
-def clean_history(store, days):
-    cutoff = time.time() - days * 86400
-    for path in store.history.glob("task_*"):
-        if path.stat().st_mtime >= cutoff:
-            continue
-        j = json.loads(path.read_text())
-        child = j["child"]
-        if child and (store.done / child).exists():
-            continue
-        if child:
-            (store.children / child).unlink(missing_ok=True)
-        (store.logs / (path.name + ".log")).unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
 
 
 def list_jobs(store, pattern=None):
@@ -207,12 +173,15 @@ def main():
     parser.add_argument("--slots", type=int)
     parser.add_argument("--grace", type=int)
     parser.add_argument("--mode")
+    parser.add_argument("--no-accounting", action="store_true")
     parser.add_argument("--paused", action="store_true")
     parser.add_argument("--timeout", type=int, default=0)
     args = parser.parse_args()
     store = StageStore(args.state, args.logs)
     if args.op == "clean":
-        clean_history(store, int(args.arg))
+        from task_history import Cleanup
+
+        return Cleanup(store, int(args.arg)).run(not args.no_accounting)
     elif args.op == "tick":
         from staging_scheduler import tick
 
@@ -224,6 +193,8 @@ def main():
         if requested > args.budget:
             raise ValueError(f"请求 {requested} 字节超过整机预算 {args.budget} 字节")
     elif args.op == "recent":
+        from task_history import recent
+
         recent(store)
     elif args.op == "list":
         list_jobs(store)

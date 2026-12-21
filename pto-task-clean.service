@@ -1,0 +1,11 @@
+[Unit]
+Description=Archive completed pto-task jobs and expire their logs
+RequiresMountsFor=/home/pypto-tools/pto-task/app
+ConditionPathExists=/home/pypto-tools/pto-task/config/taskqueue.conf
+
+[Service]
+Type=oneshot
+ExecStart=/home/pypto-tools/pto-task/app/task-submit --clean
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=infinity

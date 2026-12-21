@@ -156,18 +156,53 @@ class StageStore:
     def directory(self, job):
         return self.jobs / job
 
+    def archive(self, task, suffix=""):
+        if not ID.fullmatch(task):
+            raise ValueError("invalid task ID for archive")
+        return self.state / "archive" / task[5:13] / (task + suffix)
+
+    def locate(self, live, task, suffix=""):
+        if live.exists() or not ID.fullmatch(task):
+            return live
+        return self.archive(task, suffix)
+
+    def result(self, task):
+        return self.locate(self.done / task, task)
+
+    def log_file(self, task):
+        return self.locate(self.logs / (task + ".log"), task, ".log")
+
+    def parent_record(self, task):
+        return self.locate(self.history / task, task, ".parent")
+
+    def child_link(self, task):
+        return self.locate(self.children / task, task, ".child")
+
+    def read_history(self, task, live, suffix, reader=read):
+        try:
+            return reader(live)
+        except FileNotFoundError:
+            return reader(self.archive(task, suffix))
+
     def parent_of(self, task):
-        pointer = self.children / task
-        return pointer.read_text().strip() if pointer.is_file() else task
+        try:
+            pointer = self.read_history(task, self.children / task, ".child")
+        except FileNotFoundError:
+            return task
+        parent = pointer.decode().strip()
+        if not ID.fullmatch(parent):
+            raise ValueError("invalid child link")
+        return parent
 
     def read_job(self, job):
         try:
             return self.active_job(job)
         except FileNotFoundError:
             pass
-        if (self.history / job).exists():
-            return json.loads((self.history / job).read_text())
-        return self.from_request(job, fields(self.request(job)))
+        try:
+            return json.loads(self.read_history(job, self.history / job, ".parent"))
+        except FileNotFoundError:
+            return self.from_request(job, fields(self.request(job)))
 
     @staticmethod
     def from_request(job, req):
@@ -191,7 +226,7 @@ class StageStore:
         child = j["child"]
         if not child:
             return "-"
-        if (self.done / child).exists():
+        if self.result(child).exists():
             return "DONE"
         if (self.running / child).exists():
             locked = self.locked(j)
