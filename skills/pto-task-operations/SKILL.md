@@ -1,11 +1,16 @@
 ---
 name: pto-task-operations
-description: Use task-submit (pto-task) to run only the on-device stage of NPU jobs, pass allocated card IDs to workloads, and check task status and usage.
+description: Use task-submit (pto-task) for NPU jobs, pto-filepin reuse, CPU-only weight staging with --prepare and --memory, device allocation, job status and usage.
 ---
 
-# Submit only the on-device stage
+# Choose the submission mode
 
-**Build, install dependencies, and prepare inputs before calling `task-submit`. Submit only the command that runs on the NPU.** Collect logs and summarize results after the job returns. If the entry point is a script, check what it launches so the card stays allocated only for the device work.
+Compile and install dependencies before submission. Inspect wrappers so that only
+device work occupies cards. Collect results after the job returns.
+
+- **Ordinary job** — prepare inputs first, then submit the device command.
+- **Staged job** — if weights must stay in host memory while waiting for cards,
+  read `task-submit --skill staging` for the host budget and the two entry points.
 
 ```bash
 cmake --build build -j 8 &&
@@ -16,12 +21,55 @@ Run hardware prechecks (`npu-smi`, DCMI, or ACL initialization) inside the same 
 
 ## Optional weight staging
 
-On a host with `MEMORY_BUDGET` enabled, a workload using `task_staging` can
-submit once with `--memory SIZE --prepare 'python replay.py prepare' --device auto --run 'python replay.py run --device "$TASK_DEVICE"'`.
-Keep compilation outside this submission. The preparation command is CPU-only.
-Publish the completed buffers with `ready_and_wait()` and map them with `attach()`
-in the device command. Only the ready child queues for cards. Wait on the
-parent ID for full cleanup. See the repository's `examples/staged_weights.py`.
+**Check for resident weights on the execution host before loading or copying.**
+Run `command -v pto-filepin && pto-filepin list` outside the device job.
+Check the published path against the required model revision, index, shards and
+layout. A group name alone cannot establish a match.
+
+- If the loader can read the matching group directly, use its published path
+  in an ordinary job. Avoid a second pin or `job.stage_file()` on that path.
+  The latter copies the full input into a new memfd. Filepin saves a host
+  copy only when reused directly. The NPU still needs its device transfer.
+- If packing is required, read the resident files in the CPU parent and write
+  the packed output directly into `job.shared_buffer()` when possible. Keep
+  the mapping open through `ready_and_wait()`. A file path alone cannot be
+  published as a staging buffer.
+- If the tool or mount is unavailable, or the group is incomplete, use a
+  verified source. Do not pin or release shared groups without authorization.
+
+Check `task-submit --list` for the staging budget and available host memory.
+The budget is shared by all parents. Staging defaults to enabled unless
+`MEMORY_BUDGET=0`. Set `--memory` to the peak additional host memory needed,
+including any simultaneous snapshots, packed outputs and temporary buffers.
+If one job exceeds the total, submission fails. If it only exceeds the
+remaining budget, it waits without a card. The scheduler totals reservations
+and does not check live free memory. Never understate the request to fit.
+If the peak is too large, reuse the published weights directly, reduce
+temporary copies or choose a host with enough budget and available RAM.
+Compile and install dependencies first.
+
+One submission creates **one CPU parent and at most one device child**.
+`--device-num N` assigns N cards to that same child. Never submit a nested job.
+
+```bash
+task-submit --memory 80GiB --prepare 'python replay.py prepare' \
+  --device auto --run 'python replay.py run --device "$TASK_DEVICE"'
+```
+
+Implement both modes in `replay.py` using `import task_staging as job`.
+
+1. **prepare** runs without a card. Do not query or initialize the NPU.
+   For an unpinned file, inside `with job.stage_file(path) as weights:`, call
+   `job.ready_and_wait({"buffers": {"weights": weights}})`. This queues the
+   child and keeps the weights alive. Exiting early fails the job.
+2. **run** receives the allocated device IDs in `TASK_DEVICE`. Use
+   `with job.attach(job.manifest()["buffers"]["weights"]) as buf:`,
+   upload from `buf` and wait for the upload to finish before leaving the block.
+
+Without `--run` the command returns the parent ID. Use `--status ID` to see
+both stages and `--wait ID` on the parent to include cleanup. Use `--cancel ID`
+before device claim and `--kill ID` afterwards. See `examples/staged_weights.py`
+in the source repository.
 
 ## Use the allocated cards
 

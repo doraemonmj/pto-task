@@ -17,7 +17,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from staging_store import ID, StageStore, clock, fields, marker, size
+from staging_store import ID, StageStore, clock, fields, marker, reserved_bytes, size
 
 
 def describe(j, status):
@@ -147,8 +147,44 @@ def follow(store, job, task, timeout, interactive):
         time.sleep(0.1)
 
 
-def list_jobs(store, pattern=None):
-    for j in store.load_visible():
+def format_bytes(value):
+    for unit in ("GiB", "MiB", "KiB"):
+        scale = size("1" + unit)
+        if value >= scale:
+            return f"{value / scale:.2f}".rstrip("0").rstrip(".") + " " + unit
+    return f"{value} B"
+
+
+def memory_summary(budget, used):
+    try:
+        limit = memory_budget(budget)
+    except (ValueError, OSError):
+        return "内存预算配置异常"
+    total = format_bytes(limit)
+    reserved = "未知" if used is None else format_bytes(used)
+    remaining = "未知" if used is None else format_bytes(max(0, limit - used))
+    if budget == "auto":
+        total += "（自动）"
+    available = "未知"
+    try:
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    available = format_bytes(int(line.split()[1]) * 1024)
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    return "\t".join((total, reserved, remaining, available))
+
+
+def list_jobs(store, pattern=None, budget=None):
+    unreadable = set()
+    jobs = store.load_visible(unreadable)
+    if budget is not None:
+        # Use the same snapshot for both the configuration header and task rows.
+        jobs = list(jobs)
+        print(memory_summary(budget, None if unreadable else reserved_bytes(jobs)))
+    for j in jobs:
         if pattern is not None:
             if pattern in j["command"] or pattern in j["prepare"]:
                 print(j["id"])
@@ -160,6 +196,17 @@ def list_jobs(store, pattern=None):
         describe(j, status)
 
 
+def memory_budget(value):
+    """Use the same stable host limit for submission and scheduler admission."""
+    if value == "auto":
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages <= 0 or page_size <= 0:
+            raise ValueError("cannot determine physical memory, set MEMORY_BUDGET")
+        return min(pages * page_size // 8, 256 << 30)
+    return 0 if value == "0" else size(value)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("state", type=Path)
@@ -169,7 +216,7 @@ def main():
         choices="clean tick size recent list find check status cancel kill wait log".split(),
     )
     parser.add_argument("arg", nargs="?")
-    parser.add_argument("--budget", type=lambda value: 0 if value == "0" else size(value))
+    parser.add_argument("--budget")
     parser.add_argument("--slots", type=int)
     parser.add_argument("--grace", type=int)
     parser.add_argument("--mode")
@@ -178,6 +225,10 @@ def main():
     parser.add_argument("--timeout", type=int, default=0)
     args = parser.parse_args()
     store = StageStore(args.state, args.logs)
+    if args.op in ("tick", "size"):
+        if args.budget is None:
+            parser.error("--budget is required")
+        args.budget = memory_budget(args.budget)
     if args.op == "clean":
         from task_history import Cleanup
 
@@ -197,7 +248,7 @@ def main():
 
         recent(store)
     elif args.op == "list":
-        list_jobs(store)
+        list_jobs(store, budget=args.budget)
     elif args.op == "find":
         list_jobs(store, args.arg)
     elif ID.fullmatch(args.arg or ""):

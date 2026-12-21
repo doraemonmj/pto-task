@@ -17,8 +17,21 @@ from unittest import mock
 
 from test_staging import StagingFixture
 import task_staging as sdk
+from staging import memory_budget
 from staging_store import size
 from staging_worker import identity
+
+
+class MemoryBudgetTests(unittest.TestCase):
+    def test_auto_scales_and_caps_without_changing_explicit_values(self):
+        for total, expected in [(64, 8), (2048, 256), (4096, 256)]:
+            values = {"SC_PHYS_PAGES": total << 18, "SC_PAGE_SIZE": 4096}
+            with mock.patch("os.sysconf", side_effect=values.__getitem__):
+                self.assertEqual(memory_budget("auto"), expected << 30)
+        self.assertEqual(memory_budget("0"), 0)
+        self.assertEqual(memory_budget("512GiB"), 512 << 30)
+        with self.assertRaises(ValueError):
+            size("auto")
 
 
 class StorageEdges(unittest.TestCase):
@@ -173,6 +186,79 @@ class StorageEdges(unittest.TestCase):
 
 
 class QueueEdges(StagingFixture):
+    def test_missing_budget_defaults_to_auto(self):
+        self.config.write_text(self.config.read_text().replace("MEMORY_BUDGET=16KiB\n", ""))
+        self.env["MEMORY_BUDGET"] = "0"
+        self.start_daemon()
+        listing = self.call("--list")
+        self.assertRegex(listing, r"内存预算：.+（自动）")
+        self.assertIn("已预约：0 B", listing)
+        self.assertIn("系统可用：", listing)
+        self.call(*self.args("default", "--run"))
+        self.call(*self.args("over", "--memory", "257GiB"), code=1)
+        self.call(*self.args("invalid", "--memory", "auto"), code=1)
+
+    def test_explicit_disable_and_reload_default(self):
+        base = self.config.read_text().replace("MEMORY_BUDGET=16KiB\n", "")
+        self.config.write_text(base + "MEMORY_BUDGET=0\n")
+        self.env["MEMORY_BUDGET"] = "auto"
+        self.start_daemon()
+        self.assertIn("  父子任务 │ 关闭", self.call("--list").splitlines())
+        self.call(*self.args("disabled"), code=1)
+        self.assertFalse(list((self.state / "pending").glob("stage_*")))
+        self.call("--no-device", "--run", "true")
+        self.config.write_text(base)
+        self.daemon.send_signal(signal.SIGHUP)
+        self.wait_for(lambda: "config reloaded" in (self.logs / "taskqueue.log").read_text())
+        self.call(*self.args("reenabled", "--run"))
+
+    def test_auto_at_startup_and_after_hot_reload(self):
+        self.config.write_text(self.config.read_text().replace("MEMORY_BUDGET=16KiB", "MEMORY_BUDGET=auto"))
+        self.start_daemon()
+        self.call(*self.args("auto", "--run"))
+        self.daemon.send_signal(signal.SIGHUP)
+        self.wait_for(lambda: "config reloaded" in (self.logs / "taskqueue.log").read_text())
+        self.call(*self.args("reloaded", "--run"))
+
+    def test_list_aligned_module_details(self):
+        with self.config.open("a") as f:
+            f.write("MAX_CONCURRENT=8\nMAX_TIME_HARD_CAP=180\nTASK_RETENTION_DAYS=3\n"
+                    "MAX_TIME_HARD_CAP_BY_USER=duanshijin=0,zhangxingxing=0,yangyaodong=0\n"
+                    "MEMORY_BUDGET=256GiB\n")
+        (self.config.parent / "submit-limits.toml").write_text(
+            "[default]\nenabled=true\nmax_submits_per_minute=2\nmax_pending=4\n"
+        )
+        header = self.call("--list").split("\n\n", 1)[0].splitlines()
+        self.assertEqual(len(header), 8)
+        self.assertEqual(header[0], "=== 配置 ===")
+        self.assertEqual(header[1], "  任务并发 │ 最大并发：8           8 卡并发：不限")
+        self.assertEqual(header[2], "  运行时长 │ 默认上限：3 分钟")
+        self.assertEqual(header[3], "           │ 例外用户：duanshijin（不限时）、zhangxingxing（不限时）、yangyaodong（不限时）")
+        self.assertEqual(header[4], "  提交限制 │ 开启                  提交频率：2 次/分钟     排队上限：4 个")
+        self.assertEqual(header[5], "  父子任务 │ 开启                  准备并发：2 个          内存预算：256 GiB")
+        self.assertTrue(header[6].startswith("           │ 已预约：0 B           剩余额度：256 GiB       系统可用："))
+        self.assertEqual(header[7], "  日志清理 │ 开启                  保留时间：3 天")
+
+    def test_grouped_config_and_unavailable_reservations(self):
+        self.env.update(MAX_STAGING_CONCURRENT="999", AUTO_CLEAN_ENABLED="true")
+        with self.config.open("a") as f:
+            f.write("MAX_STAGING_CONCURRENT=0\nTASK_RETENTION_DAYS=3\nAUTO_CLEAN_ENABLED=false\n")
+        active = self.stage / "active"
+        active.mkdir(parents=True)
+        (active / "task_20260101_000000_1").write_text("corrupt")
+        listing = self.call("--list")
+        self.assertRegex(listing, r"任务并发 │ 最大并发：1 +8 卡并发：不限")
+        self.assertRegex(listing, r"父子任务 │ 开启 +准备并发：不限 +内存预算：16 KiB")
+        self.assertRegex(listing, r"已预约：未知 +剩余额度：未知")
+        self.assertIn("提交限制 │ 关闭", listing)
+        self.assertIn("  日志清理 │ 关闭", listing.splitlines())
+        self.assertNotIn("=== Memory ===", listing)
+        with self.config.open("a") as f:
+            f.write("MEMORY_BUDGET=bad\n")
+        listing = self.call("--list")
+        self.assertIn("内存预算配置异常", listing)
+        self.assertIn("=== Pending ===", listing)
+
     def test_quoted_working_directory(self):
         self.start_daemon()
         folder = self.root / "model's inputs 训练"

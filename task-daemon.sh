@@ -30,6 +30,7 @@ if [[ -L "$CONFIG_DIR" || -L "$CONF_FILE" ||
     exit 1
 fi
 unset MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET MAX_STAGING_CONCURRENT
+MEMORY_BUDGET=auto
 source "$CONF_FILE"
 STATE_DIR="${STATE_DIR:-${BASE_DIR:-}}"
 if [[ -z "$STATE_DIR" ]]; then
@@ -85,9 +86,11 @@ MAINT_FILE="$STATE_DIR/maintenance"
 CURRENT_JOBS=0
 STAGE_DIR="$STATE_DIR/staging"
 MEMORY_BUDGET=${MEMORY_BUDGET:-0}
+valid_memory_budget() {
+    [[ "$1" =~ ^(auto|0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ]]
+}
 MAX_STAGING_CONCURRENT=${MAX_STAGING_CONCURRENT:-2}
-if [[ ! "$MEMORY_BUDGET" =~ ^(0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ||
-      ! "$MAX_STAGING_CONCURRENT" =~ ^[0-9]+$ ]]; then
+if ! valid_memory_budget "$MEMORY_BUDGET" || [[ ! "$MAX_STAGING_CONCURRENT" =~ ^[0-9]+$ ]]; then
     echo "error: invalid MEMORY_BUDGET or MAX_STAGING_CONCURRENT" >&2
     exit 1
 fi
@@ -424,7 +427,7 @@ reload_runtime_config() {
 
     # 配置由 root 管理。只在信号路径读取明确支持热更新的键，不执行 shell。
     read_hot_key() {
-        local wanted="$1" line value=""
+        local wanted="$1" line value="${2-}"
         while IFS= read -r line || [[ -n "$line" ]]; do
             line=${line#"${line%%[![:blank:]]*}"}
             case "$line" in
@@ -445,9 +448,12 @@ reload_runtime_config() {
     new_cap=$(read_hot_key MAX_TIME_HARD_CAP)
     new_grace=$(read_hot_key KILL_GRACE)
     new_priority=$(read_hot_key PRIORITY_AGING_SECONDS)
-    new_budget=$(read_hot_key MEMORY_BUDGET)
+    if new_budget=$(read_hot_key MEMORY_BUDGET auto) && valid_memory_budget "${new_budget:-0}"; then
+        MEMORY_BUDGET=${new_budget:-0}
+    else
+        log "invalid MEMORY_BUDGET or unreadable config; keeping previous staging budget"
+    fi
     new_slots=$(read_hot_key MAX_STAGING_CONCURRENT)
-    [[ "$new_budget" =~ ^(0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ]] && MEMORY_BUDGET="$new_budget"
     [[ "$new_slots" =~ ^[0-9]+$ ]] && MAX_STAGING_CONCURRENT="$new_slots"
 
     [[ "$new_max" =~ ^[1-9][0-9]*$ ]] && MAX_CONCURRENT="$new_max"

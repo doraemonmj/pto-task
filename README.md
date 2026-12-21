@@ -182,7 +182,7 @@ For jobs that must keep host weights alive across device queueing, use
 `--prepare` and `--memory` with a device request. The CPU parent consumes a
 memory reservation. Only the ready child enters device scheduling. See the
 [Python example](examples/staged_weights.py) and [handoff guide](GUIDE_ZH.md#先准备权重再排卡).
-The host administrator must enable staging. Budget for peak host usage,
+Staging is available by default. Budget for peak host usage,
 including temporary packing buffers. The reservation does not cap process RSS.
 
 ## Configuration and security
@@ -193,7 +193,7 @@ credentials in it. The software does not store or print credentials.
 
 | Key | Default | Meaning |
 |---|---:|---|
-| `MEMORY_BUDGET` | `0` | Total host staging reservation, e.g. `256GiB`. Zero disables two-stage submissions |
+| `MEMORY_BUDGET` | `auto` | Shared staging budget. Auto uses 1/8 of physical RAM up to 256 GiB. A fixed size such as `80GiB` overrides auto. Set `0` to disable staging. Upgrades preserve explicit values, including zero. |
 | `MAX_STAGING_CONCURRENT` | `2` | Concurrent preparations, excluding parents holding ready data. Zero disables this count limit |
 | `MAX_CONCURRENT` | `10` | Maximum simultaneously running jobs |
 | `SCHEDULER_MODE` | `backfill` | `backfill` for opportunistic throughput, or `pool_aware_reservation` for pool-aware multi-device reservation |

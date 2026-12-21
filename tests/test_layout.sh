@@ -29,13 +29,29 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 for module in task_staging staging_store staging_worker staging_scheduler staging submit_limits; do
     [[ -f "$INSTALL_ROOT/app/$module.py" ]]
 done
-grep -q '^MEMORY_BUDGET=0 ' "$INSTALL_ROOT/config/taskqueue.conf"
+grep -q '^MEMORY_BUDGET=auto ' "$INSTALL_ROOT/config/taskqueue.conf"
 grep -q '^MAX_STAGING_CONCURRENT=2 ' "$INSTALL_ROOT/config/taskqueue.conf"
 [[ -x "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -f "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md" ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md")" == 644 ]]
 grep -q '^name: pto-task-operations$' "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md"
-"$BIN_DIR/task-submit" --skill | grep -q '^name: pto-task-operations$'
+"$BIN_DIR/task-submit" --skill > "$TEST_ROOT/full-skill"
+cmp "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md" "$TEST_ROOT/full-skill"
+for client in task-submit pto-task; do
+    "$BIN_DIR/$client" --help > "$TEST_ROOT/help"
+    grep -Fq 'task-submit --skill staging' "$TEST_ROOT/help"
+    "$BIN_DIR/$client" --skill staging > "$TEST_ROOT/staging-skill"
+    ! grep -Fq 'pto-filepin list' "$TEST_ROOT/help" || exit 1
+    grep -Fq 'pto-filepin list' "$TEST_ROOT/staging-skill"
+    grep -Fq 'MEMORY_BUDGET=auto ' "$TEST_ROOT/staging-skill"
+    grep -Fq 'at most one device child' "$TEST_ROOT/staging-skill"
+    grep -Fq 'job.ready_and_wait(' "$TEST_ROOT/staging-skill"
+    grep -Fq 'job.attach(' "$TEST_ROOT/staging-skill"
+    ! grep -Fq '## Use the allocated cards' "$TEST_ROOT/staging-skill" || exit 1
+done
+printf 'MEMORY_BUDGET=32GiB\n' > "$TEST_ROOT/staging.conf"
+TASKQUEUE_CONF="$TEST_ROOT/staging.conf" "$BIN_DIR/task-submit" --skill staging > "$TEST_ROOT/enabled"
+grep -Fq 'MEMORY_BUDGET=32GiB ' "$TEST_ROOT/enabled"
 [[ -f "$INSTALL_ROOT/config/pypto-env.conf" ]]
 grep -Fqx 'ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}"' \
     "$INSTALL_ROOT/config/pypto-env.conf"
@@ -247,6 +263,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
     fi
 fi
 
+sed -i 's/^MEMORY_BUDGET=.*/MEMORY_BUDGET=0/' "$INSTALL_ROOT/config/taskqueue.conf"
 printf 'MAX_CONCURRENT=23\n' >> "$INSTALL_ROOT/config/taskqueue.conf"
 printf 'MODELS_ROOT=/srv/shared-models\n' >> "$INSTALL_ROOT/config/pypto-env.conf"
 mkdir -p "$INSTALL_ROOT/state/pending"
@@ -256,6 +273,7 @@ chmod 755 "$INSTALL_ROOT/state/locks"
 install -m 600 /dev/null "$INSTALL_ROOT/state/locks/npu_device_30.lock"
 historical_lock_inode="$(stat -c '%d:%i' "$INSTALL_ROOT/state/locks/npu_device_30.lock")"
 bash "$REPO_DIR/setup.sh" --tools-root "$TOOLS_ROOT" --bin-dir "$BIN_DIR" --sbin-dir "$SBIN_DIR"
+grep -qx 'MEMORY_BUDGET=0' "$INSTALL_ROOT/config/taskqueue.conf"
 grep -qx 'MAX_CONCURRENT=23' "$INSTALL_ROOT/config/taskqueue.conf"
 grep -qx 'MODELS_ROOT=/srv/shared-models' "$INSTALL_ROOT/config/pypto-env.conf"
 [[ "$(<"$INSTALL_ROOT/state/pending/sentinel")" == keep ]]

@@ -7,7 +7,7 @@ import sys
 import time
 
 import staging_worker as worker
-from staging_store import atomic, clock, fields, marker, stamp
+from staging_store import atomic, clock, fields, marker, reserved_bytes, stamp
 
 
 def allocate_child(store, j):
@@ -273,7 +273,7 @@ def advance(store, j, *, budget, mode, grace, can_launch):
 def tick(store, *, budget, slots, mode, grace, paused=False):
     jobs, unreadable = store.reconcile()
     active = jobs.values()
-    used = sum(j["reserved"] for j in active if j["phase"] != "WAIT_MEMORY")
+    used = reserved_bytes(active)
     preparing = sum(j["phase"] == "STAGING" for j in active)
     for j in sorted(active, key=lambda r: (r["start"], r["id"])):
         old = j["phase"]
