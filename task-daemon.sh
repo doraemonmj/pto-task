@@ -29,7 +29,7 @@ if [[ -L "$CONFIG_DIR" || -L "$CONF_FILE" ||
     echo "error: $CONF_FILE and its parent must be root-owned, non-symlink, and not group/world-writable" >&2
     exit 1
 fi
-unset MAX_TIME_HARD_CAP_BY_USER
+unset MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET MAX_STAGING_CONCURRENT
 source "$CONF_FILE"
 STATE_DIR="${STATE_DIR:-${BASE_DIR:-}}"
 if [[ -z "$STATE_DIR" ]]; then
@@ -83,6 +83,27 @@ if [[ "$TASK_EXECUTION_MODE" == HwHiAiUser ]]; then
 fi
 MAINT_FILE="$STATE_DIR/maintenance"
 CURRENT_JOBS=0
+STAGE_DIR="$STATE_DIR/staging"
+MEMORY_BUDGET=${MEMORY_BUDGET:-0}
+MAX_STAGING_CONCURRENT=${MAX_STAGING_CONCURRENT:-2}
+if [[ ! "$MEMORY_BUDGET" =~ ^(0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ||
+      ! "$MAX_STAGING_CONCURRENT" =~ ^[0-9]+$ ]]; then
+    echo "error: invalid MEMORY_BUDGET or MAX_STAGING_CONCURRENT" >&2
+    exit 1
+fi
+
+stage_daemon() {
+    command -p python3 -I -B "$SCRIPT_DIR/staging.py" "$STATE_DIR" "$LOGS_DIR" "$@"
+}
+
+stage_tick() {
+    if ! compgen -G "$PENDING_DIR/stage_task_*" >/dev/null &&
+       ! compgen -G "$STAGE_DIR/active/task_*" >/dev/null; then return 0; fi
+    local -a flags=()
+    [[ -e "$MAINT_FILE" || "${1:-}" == paused ]] && flags+=(--paused)
+    stage_daemon tick --budget "$MEMORY_BUDGET" --slots "$MAX_STAGING_CONCURRENT" \
+        --mode "$TASK_EXECUTION_MODE" --grace "$KILL_GRACE" "${flags[@]}" 2>>"$LOG_FILE"
+}
 IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
 
 parse_task_file() {
@@ -187,6 +208,14 @@ task_cancelled() {
     # supervisor removes running/. That normal completion is not client loss.
     [[ -f "$DONE_DIR/$task_id" ]] && return 1
     [[ -f "$KILL_DIR/$task_id" ]] && return 0
+    if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+        local parent
+        IFS= read -r parent < "$STAGE_DIR/children/$task_id" || :
+        if [[ -f "$KILL_DIR/stage_$parent" ]]; then
+            request_task_cancel "$task_id" user_cancel
+            return 0
+        fi
+    fi
     if ! ci_client_alive "$file"; then
         request_task_cancel "$task_id" client_lost
         return 0
@@ -200,13 +229,13 @@ append_lifecycle_result() {
     local task_id="$1" result="$2" key value reason
     while IFS='=' read -r key value; do
         case "$key" in
-            CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID)
+            CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID|STAGE_CLAIM|STAGE_MAX_TIME)
                 printf '%s=%s\n' "$key" "$value" >> "$result" ;;
         esac
     done < "$RUNNING_DIR/$task_id"
     if [[ -f "$KILL_DIR/$task_id" ]]; then
         reason=$(read_field CANCEL_REASON "$KILL_DIR/$task_id" || true)
-        case "$reason" in client_lost|signal|user_cancel) ;; *) reason=user_cancel ;; esac
+        case "$reason" in client_lost|signal|user_cancel|device_timeout) ;; *) reason=user_cancel ;; esac
         printf 'CANCEL_REASON=%s\n' "$reason" >> "$result"
     fi
 }
@@ -391,7 +420,7 @@ load_runtime_devices() {
 # SIGHUP 热加载不会改变 BASE_DIR；目录迁移仍需要停服。
 reload_runtime_config() {
     local old_state="$STATE_DIR"
-    local new_max new_cap new_user_caps new_grace new_priority
+    local new_max new_cap new_user_caps new_grace new_priority new_budget new_slots
 
     # 配置由 root 管理。只在信号路径读取明确支持热更新的键，不执行 shell。
     read_hot_key() {
@@ -416,6 +445,10 @@ reload_runtime_config() {
     new_cap=$(read_hot_key MAX_TIME_HARD_CAP)
     new_grace=$(read_hot_key KILL_GRACE)
     new_priority=$(read_hot_key PRIORITY_AGING_SECONDS)
+    new_budget=$(read_hot_key MEMORY_BUDGET)
+    new_slots=$(read_hot_key MAX_STAGING_CONCURRENT)
+    [[ "$new_budget" =~ ^(0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ]] && MEMORY_BUDGET="$new_budget"
+    [[ "$new_slots" =~ ^[0-9]+$ ]] && MAX_STAGING_CONCURRENT="$new_slots"
 
     [[ "$new_max" =~ ^[1-9][0-9]*$ ]] && MAX_CONCURRENT="$new_max"
     [[ "$new_cap" =~ ^[0-9]+$ ]] && MAX_TIME_HARD_CAP="$new_cap"
@@ -526,6 +559,11 @@ finalize_interrupted() {
     local rf="$RUNNING_DIR/$task_id"
     local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
     [ -f "$rf" ] || return 0
+    # A crash just after the atomic done rename leaves only metadata to clean.
+    if [[ -f "$DONE_DIR/$task_id" ]]; then
+        rm -f "$rf" "$RUNNING_DIR/${task_id}.env" "$FIFO_DIR/$task_id" "$LOGS_DIR/${task_id}.sh"
+        return
+    fi
     local submit_user submit_time command device start_time request_raw request_origin
     local sequence_source policy_conf policy_whitelist policy_blacklist policy_ignore_whitelist policy_env_pool
     local global_pool global_pool_source
@@ -569,16 +607,32 @@ EOF
     rm -f "$rf" "$RUNNING_DIR/${task_id}.env" "$FIFO_DIR/${task_id}" "$LOGS_DIR/${task_id}.sh"
 }
 
-# 启动时回收上一个 daemon 遗留的 running 任务。单例检查已保证旧 daemon 已死，
-# 故所有遗留任务的监管进程（run_task）都已消失：
-#   - TASK_PID 已退出 → 收尾，释放被永久占用的设备
-#   - TASK_PID 仍存活（旧 daemon 被 kill -9、未触发 cleanup）→ 任务仍合法占用设备，保留原状
+# A supervisor can outlive the previous daemon while sweeping workers or
+# committing the result. Authenticate reparented processes across restart.
+owner_alive() {
+    local pid="$1" rf="$2" line ticks boot
+    local -a fields
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    { IFS= read -r line < "/proc/$pid/stat"; } 2>/dev/null || return 1
+    read -ra fields <<< "${line##*) }"
+    [[ "${fields[0]:-Z}" != Z && "${fields[0]:-X}" != X ]] || return 1
+    [[ "${fields[1]:-}" != "$$" ]] || return 0
+    ticks=$(read_field RUN_TASK_START_TICKS "$rf") || return 1
+    boot=$(read_field RUN_TASK_BOOT_ID "$rf") || return 1
+    [[ "$boot" == "$HOST_BOOT_ID" && -n "$ticks" && "${fields[19]:-}" == "$ticks" ]]
+}
+
 reconcile_running() {
     for rf in "$RUNNING_DIR"/task_*; do
         [ -f "$rf" ] || continue
         [[ "$rf" == *.env ]] && continue
-        local task_id tpid
+        local task_id tpid owner
         task_id=$(basename "$rf")
+        owner=$(read_field RUN_TASK_PID "$rf")
+        if owner_alive "$owner" "$rf"; then
+            log "reconcile: $task_id supervisor $owner still active"
+            continue
+        fi
         tpid=$(read_field TASK_PID "$rf")
         if [ -n "$tpid" ] && kill -0 "$tpid" 2>/dev/null; then
             log "reconcile: $task_id still alive (pid=$tpid), leaving as-is"
@@ -609,7 +663,7 @@ run_task() {
     local monitor_proc_stat monitor_proc_fields
     if IFS= read -r monitor_proc_stat < "/proc/$BASHPID/stat"; then
         read -ra monitor_proc_fields <<< "${monitor_proc_stat##*) }"
-        printf 'RUN_TASK_START_TICKS=%s\n' "${monitor_proc_fields[19]}" >> "$RUNNING_DIR/$task_id"
+        printf 'RUN_TASK_START_TICKS=%s\nRUN_TASK_BOOT_ID=%s\n' "${monitor_proc_fields[19]}" "$HOST_BOOT_ID" >> "$RUNNING_DIR/$task_id"
     fi
 
     parse_task_file "$RUNNING_DIR/$task_id"
@@ -723,10 +777,13 @@ run_task() {
     {
         echo '#!/bin/bash'
         # cd to working directory
-        if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
-            echo "cd '$WORK_DIR'"
+        if [ -n "$WORK_DIR" ]; then
+            printf 'cd -- %q || exit 125\n' "$WORK_DIR"
         fi
         # 写入原始命令（无需转义，直接写入脚本文件）
+        if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+            echo 'touch "$TASK_STAGE_DIR/locked" || exit 125'
+        fi
         echo "$COMMAND"
     } > "$task_script"
     chmod 644 "$task_script"
@@ -824,6 +881,9 @@ run_task() {
         fi
     fi
 
+    if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+        printf 'STAGE_MAX_TIME=%s\n' "$effective_max_time" >> "$RUNNING_DIR/$task_id"
+    fi
     log "exec: pid=$task_pid (max_time=${effective_max_time}s)"
 
     # 超时看门狗：超过 MAX_TIME 自动 kill（0=不限时）
@@ -835,6 +895,9 @@ run_task() {
             IFS= read -r -t "$effective_max_time"
             (( $? > 128 )) || exit 0
             if kill -0 "$task_pid" 2>/dev/null; then
+                if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+                    request_task_cancel "$task_id" device_timeout
+                fi
                 echo "[taskqueue] 任务超时 (${effective_max_time}s)，已自动终止" >> "$task_log"
                 kill -TERM -- -"$task_pid" 2>/dev/null
                 IFS= read -r -t 3
@@ -915,11 +978,26 @@ start_pending_task() {
     local pending_dev="$3"
     local pending_device_count="$4"
 
+    if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+        # A timeout or cancellation is settled by the next serial stage tick.
+        # A broken handoff cannot be retried by reading weights on a device.
+        stage_daemon check "$task_id" 2>>"$LOG_FILE" || {
+            if (( $? == 2 )); then
+                scheduler_reject_pending_task "$task_file" "$task_id" "invalid staging manifest"
+            fi
+            return 1
+        }
+    fi
     log "processing: $task_id"
 
     if ! scheduler_claim_pending "$task_file" "$task_id" "${5:-}"; then
         log "skip $task_id (claim did not complete)"
         return 1
+    fi
+    if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+        local claimed_time
+        IFS=' ' read -r claimed_time _ < /proc/uptime
+        printf 'STAGE_CLAIM=%s\n' "$claimed_time" >> "$RUNNING_DIR/$task_id"
     fi
     # The claim preserves the submitter's file ownership. Capture it before
     # rewriting DEVICE, which can replace the inode. Ignore client-supplied names.
@@ -1209,21 +1287,6 @@ count_running_tasks() {
 JOB_PIDS=("${inherited_workers[@]}")  # Supervisors still have the same parent after exec.
 declare -A REAP_SEEN   # task_id -> 连续观察到 leader 已死的轮数
 
-# 监管进程（run_task 的后台 fork）是否还活着。
-#
-# 只 kill -0 不够：pid 被复用后，一个无关进程会让该任务永远逃过回收。run_task 由
-# 主循环 `run_task ... &` 直接 fork，故父进程必然是本 daemon；比对 ppid 就能把撞车
-# 的复用 pid 排除掉。/proc/<pid>/stat 的解析方式同 session_pids：comm 字段可能含
-# 空格和括号，先剥到最后一个 ") "，剩下 state(1) ppid(2) pgrp(3) session(4) ...
-owner_alive() {
-    local pid="$1" line
-    [ -n "$pid" ] || return 1
-    { read -r line < "/proc/$pid/stat"; } 2>/dev/null || return 1
-    line="${line##*) }"
-    set -- $line
-    [ "$2" = "$$" ]
-}
-
 # 周期回收：扫描 running/，没人收尾的任务（监管它的 run_task 已消失，例如 daemon
 # 曾被 systemd cgroup 整组杀过）→ 扫会话 + 收尾，释放调度槽和 NPU。
 #
@@ -1239,7 +1302,7 @@ reap_orphans() {
         case "$rf" in *.env) continue;; esac
         task_id=$(basename "$rf")
         owner=$(read_field RUN_TASK_PID "$rf")
-        if owner_alive "$owner"; then
+        if owner_alive "$owner" "$rf"; then
             unset 'REAP_SEEN[$task_id]'            # 有人在管，收尾中或运行中
             continue
         fi
@@ -1447,18 +1510,19 @@ while $RUNNING; do
     # 维护模式：跳过调度，但继续处理 kill 和 reap
     DISPATCH_PAUSED=0
     if [ -f "$MAINT_FILE" ]; then
+        stage_tick paused || log "staging: maintenance tick failed"
         publish_monitor
         sleep "$POLL_INTERVAL"
         continue
     fi
 
     MONITOR_FAILED=0
-    if [[ "$live_reload" == false ]]; then
+    if [[ "$live_reload" == false ]] || flock -sn "$dispatch_fd"; then
+        stage_tick || log "staging: tick failed"
         scheduler_schedule_tick || MONITOR_FAILED=1
-    elif flock -sn "$dispatch_fd"; then
-        scheduler_schedule_tick || MONITOR_FAILED=1
-        flock -u "$dispatch_fd"
+        if [[ "$live_reload" == true ]]; then flock -u "$dispatch_fd"; fi
     else
+        stage_tick paused || log "staging: paused tick failed"
         DISPATCH_PAUSED=1
     fi
     publish_monitor

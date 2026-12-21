@@ -1,0 +1,246 @@
+"""Command-line entry point for staged jobs and daemon ticks."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import select
+import shutil
+import signal
+import stat
+import sys
+import time
+
+# Installed scripts run with python -I. Resolve siblings only from this app directory.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from staging_store import ID, StageStore, clock, fields, marker, size
+
+
+def describe(j, status):
+    child = j["child"] or "-"
+    print(
+        f"{j['id']}  {j['phase']}  [user={j['user']}] {j.get('memory', '')}  child={child} {status}"
+        f"  {j.get('reason', '')} {j['prepare']}"
+    )
+    if child != "-" and status in ("WAIT_DATA", "DONE"):
+        print(f"  {child}  {status}  parent={j['id']}  exit={j.get('child_exit', '-')}")
+
+
+def cancel_pending(store, job, reason):
+    """The scheduler takes a shared lock on the child during the claim."""
+    j = store.read_job(job)
+    child = j["child"]
+    path = store.pending / child if child else None
+    if path and path.is_file():
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd, "rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            if not path.is_file():
+                return False
+            marker(store.kills / ("cancel_" + job), reason)
+            return True
+    if not store.is_pending(j):
+        return False
+    marker(store.kills / ("cancel_" + job), reason)
+    return True
+
+
+def control(store, task, op, timeout):
+    if timeout < 0:
+        raise ValueError("timeout must be nonnegative")
+    job = store.parent_of(task)
+    j = store.read_job(job)
+    if op == "status":
+        if j["phase"] != "DONE":
+            j["current_seconds"] = round(max(0, clock() - j["start"]), 3)
+        describe(j, store.child_state(j))
+        print(json.dumps(j, ensure_ascii=False))
+        return 0
+    if op in ("cancel", "kill"):
+        if j["phase"] == "DONE":
+            return 0
+        if op == "cancel":
+            if os.getuid() not in (0, pwd.getpwnam(j["user"]).pw_uid):
+                raise PermissionError("only the submitter may --cancel")
+            if not cancel_pending(store, job, "user_cancel"):
+                raise ValueError("already claimed; use --kill")
+        else:
+            marker(store.kills / ("stage_" + job), "user_cancel")
+        print("已发送取消请求: " + job)
+        return 0
+    if op == "log":
+        stream_logs(store, task, j, {})
+        return 0
+    return follow(store, job, task, timeout, j.get("interactive"))
+
+
+def forward_input(path):
+    """Read only with an open FIFO. Raw reads avoid hiding lines from select()."""
+    if not path.exists() or not select.select([sys.stdin], [], [], 0)[0]:
+        return True
+    try:
+        fifo = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fifo, "wb", buffering=0) as writer:
+            if stat.S_ISFIFO(os.fstat(fifo).st_mode):
+                line = os.read(sys.stdin.fileno(), 4096)
+                if not line:
+                    return False
+                writer.write(line)
+    except OSError:
+        pass
+    return True
+
+
+def stream_logs(store, task, j, offsets):
+    job = j["id"]
+    for tid in (job, j["child"]):
+        if not tid or (task != job and tid != task):
+            continue
+        try:
+            with (store.logs / (tid + ".log")).open("rb") as f:
+                if tid not in offsets:
+                    print(f"=== {'prepare' if tid == job else 'device'} {tid} ===", flush=True)
+                f.seek(offsets.get(tid, 0))
+                shutil.copyfileobj(f, sys.stdout.buffer)
+                sys.stdout.buffer.flush()
+                offsets[tid] = f.tell()
+        except FileNotFoundError:
+            pass
+
+
+def follow(store, job, task, timeout, interactive):
+    offsets = {}
+    forward = interactive and sys.stdin.isatty()
+
+    def interrupt(sig, frame):
+        marker(store.kills / ("stage_" + job), "signal")
+        sys.exit(130 if sig == signal.SIGINT else 143)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, interrupt)
+    deadline = None
+    while True:
+        j = store.read_job(job)
+        stream_logs(store, task, j, offsets)
+        if task != job and (store.done / task).exists():
+            return int(fields(store.done / task)["EXIT_CODE"])
+        if j["phase"] == "DONE":
+            print(f"=== {job} {j.get('reason', 'completed')} (exit={j['code']}) ===")
+            return j["code"]
+        if forward and j["child"]:
+            forward = forward_input(store.state / "fifo" / j["child"])
+        if timeout and store.child_state(j) == "WAIT_DEVICE":
+            if deadline is None:
+                deadline = clock() + timeout
+            if clock() >= deadline:
+                cancel_pending(store, job, "device_queue_timeout")
+                timeout = 0
+        time.sleep(0.1)
+
+
+def recent(store):
+    items = []
+    for folder in (store.history, store.done):
+        for path in folder.glob("task_*"):
+            if not ID.fullmatch(path.name) or (store.children / path.name).exists():
+                continue
+            try:
+                items.append((path.stat().st_mtime_ns, path))
+            except FileNotFoundError:
+                continue
+    for _, path in sorted(items, reverse=True)[:20]:
+        if path.parent == store.done:
+            print(path)
+        else:
+            j = json.loads(path.read_text())
+            print(
+                f"stage {j['id']} [user={j['user']}] child={j['child'] or '-'} "
+                f"exit={j['code']} {j.get('reason', '')} {j['command']}"
+            )
+
+
+def clean_history(store, days):
+    cutoff = time.time() - days * 86400
+    for path in store.history.glob("task_*"):
+        if path.stat().st_mtime >= cutoff:
+            continue
+        j = json.loads(path.read_text())
+        child = j["child"]
+        if child and (store.done / child).exists():
+            continue
+        if child:
+            (store.children / child).unlink(missing_ok=True)
+        (store.logs / (path.name + ".log")).unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+
+
+def list_jobs(store, pattern=None):
+    for j in store.load_visible():
+        if pattern is not None:
+            if pattern in j["command"] or pattern in j["prepare"]:
+                print(j["id"])
+            continue
+        status = store.child_state(j)
+        # A separate, machine-readable row lets --list reuse this snapshot.
+        if status in ("STARTING", "RUNNING"):
+            print("@" + j["child"], status)
+        describe(j, status)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("state", type=Path)
+    parser.add_argument("logs", type=Path)
+    parser.add_argument(
+        "op",
+        choices="clean tick size recent list find check status cancel kill wait log".split(),
+    )
+    parser.add_argument("arg", nargs="?")
+    parser.add_argument("--budget", type=lambda value: 0 if value == "0" else size(value))
+    parser.add_argument("--slots", type=int)
+    parser.add_argument("--grace", type=int)
+    parser.add_argument("--mode")
+    parser.add_argument("--paused", action="store_true")
+    parser.add_argument("--timeout", type=int, default=0)
+    args = parser.parse_args()
+    store = StageStore(args.state, args.logs)
+    if args.op == "clean":
+        clean_history(store, int(args.arg))
+    elif args.op == "tick":
+        from staging_scheduler import tick
+
+        tick(
+            store, budget=args.budget, slots=args.slots, mode=args.mode, grace=args.grace, paused=args.paused
+        )
+    elif args.op == "size":
+        requested = size(args.arg)
+        if requested > args.budget:
+            raise ValueError(f"请求 {requested} 字节超过整机预算 {args.budget} 字节")
+    elif args.op == "recent":
+        recent(store)
+    elif args.op == "list":
+        list_jobs(store)
+    elif args.op == "find":
+        list_jobs(store, args.arg)
+    elif ID.fullmatch(args.arg or ""):
+        if args.op == "check":
+            from staging_scheduler import check_child
+
+            return 0 if check_child(store, args.arg) else 1
+        return control(store, args.arg, args.op, args.timeout)
+    else:
+        raise ValueError("invalid task ID")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, KeyError, ValueError) as exc:
+        sys.exit(f"task-submit staging: {exc}")

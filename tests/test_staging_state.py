@@ -1,0 +1,120 @@
+"""Queue protocol tests with independent stores and no daemon or hardware."""
+
+import contextlib
+import fcntl
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import staging_scheduler as scheduler
+from staging_store import StageStore, clock, marker
+import staging_worker as worker
+from submit_limits import count_pending
+
+PARENT = "task_20261220_100000_1"
+CHILD = "task_20261220_100001_2"
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = self.queue("first")
+        self.job = dict(id=PARENT, phase="WAIT_MEMORY", child="", start=clock(), reserved=4096)
+        self.store.save(self.job)
+
+    def queue(self, name):
+        store = StageStore(self.root / name, self.root / name / "logs")
+        for folder in (store.pending, store.running, store.done, store.kills):
+            folder.mkdir(parents=True)
+        store.reconcile()
+        return store
+
+    def test_same_id_in_two_queues(self):
+        other = self.queue("second")
+        other.save(dict(self.job, reserved=8192))
+        self.store.transition(self.job, "STAGING")
+        self.assertEqual(self.store.read_job(PARENT)["phase"], "STAGING")
+        self.assertEqual(other.read_job(PARENT)["phase"], "WAIT_MEMORY")
+        self.assertEqual(other.read_job(PARENT)["reserved"], 8192)
+
+    def test_invalid_transitions_do_not_modify_state_or_timing(self):
+        before = self.store.read_job(PARENT)
+        for target in ("HOLDING", "DONE", "WAIT_MEMORY", "WAIT_DATA", "unknown"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.store.transition(self.job, target)
+            self.assertEqual(self.job, before)
+            self.assertEqual(self.store.read_job(PARENT), before)
+
+    def test_pending_count_follows_child_claim(self):
+        store = self.store
+        store.request(PARENT).touch()
+        self.assertEqual(count_pending(store.pending, os.getuid()), 1)
+        store.transition(self.job, "STAGING")
+        self.job["child"] = CHILD
+        (store.children / CHILD).write_text(PARENT)
+        store.transition(self.job, "HOLDING")
+        (store.pending / CHILD).touch()
+        for location, phase, count in (
+            (store.pending, "WAIT_DEVICE", 1),
+            (store.running, "STARTING", 0),
+            (store.done, "DONE", 0),
+        ):
+            with self.subTest(phase=phase):
+                self.assertEqual(store.child_state(self.job), phase)
+                self.assertEqual(count_pending(store.pending, os.getuid()), count)
+                self.assertEqual(store.is_pending(self.job), bool(count))
+            if location != store.done:
+                target = store.running if location == store.pending else store.done
+                (location / CHILD).rename(target / CHILD)
+
+    def test_damaged_record_blocks_new_admissions_without_losing_pending_count(self):
+        store = self.store
+        store.request(PARENT).touch()
+        for change in ({"phase": "HOLDING"}, {"child": PARENT}, {"child": "../other"}, {"reserved": True}):
+            with self.subTest(change=change), contextlib.redirect_stderr(io.StringIO()):
+                store.save(dict(self.job, **change))
+                self.assertEqual(store.reconcile(), ({}, True))
+                self.assertEqual(count_pending(store.pending, os.getuid()), 1)
+        store.save(self.job)
+        self.assertEqual(store.reconcile(), ({PARENT: self.job}, False))
+
+    def test_release_waits_for_every_open_lease(self):
+        path = self.root / "readers"
+        path.touch()
+        with path.open("rb") as first, path.open("rb") as last:
+            for reader in (first, last):
+                fcntl.flock(reader, fcntl.LOCK_SH)
+            self.assertFalse(worker.release_readers(self.root))
+            fcntl.flock(first, fcntl.LOCK_UN)
+            self.assertFalse(worker.release_readers(self.root))
+            self.assertFalse((self.root / "release").exists())
+        self.assertTrue(worker.release_readers(self.root))
+        self.assertTrue((self.root / "release").exists())
+
+    def test_cancel_during_validation_never_publishes(self):
+        store = self.store
+        folder = store.directory(PARENT)
+        (folder / "share").mkdir(parents=True)
+        (folder / "share/manifest.json").touch()
+        (folder / "request").touch()
+        self.job.update(boot=worker.BOOT, child=CHILD, limits={"PREPARE_TIMEOUT": 0})
+        store.transition(self.job, "STAGING")
+
+        def cancel(*args):
+            marker(store.kills / ("cancel_" + PARENT), "user_cancel")
+            return "digest"
+
+        with (
+            mock.patch.object(worker, "alive", return_value=True),
+            mock.patch.object(worker, "manifest_digest", side_effect=cancel) as validate,
+        ):
+            scheduler.prepare(store, self.job)
+        validate.assert_called_once()
+        self.assertEqual(store.read_job(PARENT)["reason"], "user_cancel")
+        self.assertFalse((store.pending / CHILD).exists())
+        self.assertFalse((folder / "claim").exists())

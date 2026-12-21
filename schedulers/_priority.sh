@@ -137,13 +137,29 @@ scheduler_order_pending_tasks() {
     local -a priority_records=()
     local -a files=() normal=()
     local -A classified=()
+    local has_staged=0
 
     SCHEDULER_PRIORITY_COUNT=0
     SCHEDULER_ORDERED_TASKS=()
     for file in "$PENDING_DIR"/task_*; do
-        [[ "$file" != *.env && -f "$file" ]] && files+=("$file")
+        [[ "$file" != *.env && -f "$file" ]] || continue
+        files+=("$file")
+        [[ -f "${PENDING_DIR%/*}/staging/children/${file##*/}" ]] && has_staged=1
     done
     (( ${#files[@]} )) || return 0
+
+    # A child ID can precede publication by minutes. Order mixed queues by
+    # actual enqueue ctime, including when priority aging is disabled.
+    if (( has_staged )); then
+        local -a ordered=()
+        while IFS= read -r -d '' record; do
+            ordered+=("${record#* }")
+        done < <(printf '%s\0' "${files[@]}" |
+            LC_ALL=C xargs -0 -r stat --printf='%.9Z %n\0' -- 2>/dev/null |
+            LC_ALL=C sort -z -k1,1n -k2)
+        (( ${#ordered[@]} == ${#files[@]} )) || return 1
+        files=("${ordered[@]}")
+    fi
 
     threshold="${PRIORITY_AGING_SECONDS:-0}"
     if [[ ! "$threshold" =~ ^[0-9]+$ ]] || (( threshold == 0 )); then

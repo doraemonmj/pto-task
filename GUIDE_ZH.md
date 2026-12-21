@@ -169,13 +169,67 @@ MAX_CONCURRENT_8_CARD_TASKS=1
 无法分离的 JIT 编译应说明限制，不要虚构 compile-only/run-only 参数。
 架构预检、npu-smi、DCMI、ACL 初始化仍须放在占卡作业内。
 
+### 先准备权重再排卡
+
+普通任务沿用原命令。需要在等卡期间保留内存里的权重时，给同一份脚本提供
+`prepare` 和 `run` 两个入口，一次提交即可。请先完成编译和依赖安装。
+管理员须在 `taskqueue.conf` 设置非零 `MEMORY_BUDGET` 并让 daemon 加载配置。
+
+下面的[示例脚本](examples/staged_weights.py)从仓库根目录运行。用已有的权重文件替换
+`weights.bin`，内存大小按实际峰值填写。示例会申请卡和检查前八字节，接入模型时
+在 `run` 中调用实际的上传和执行接口。
+
+```bash
+task-submit --memory 80GiB \
+  --prepare 'python examples/staged_weights.py prepare weights.bin' \
+  --device auto --run 'python examples/staged_weights.py run --device "$TASK_DEVICE"'
+```
+
+1. 父任务等到内存配额后执行 `--prepare`，不申请设备，也不占 `MAX_CONCURRENT`。
+   `MAX_STAGING_CONCURRENT` 默认允许两个父任务同时准备，设为 0 时不限制准备数量。
+   准备结束后，等卡只保留内存配额。准备代码不能查询或初始化 NPU。
+2. 在准备入口里用 `with job.stage_file(path) as entry` 读取并封存只读文件。
+   如果模型还需要解析和打包，请在这个入口里完成。用
+   `with job.shared_buffer(nbytes, writable=False) as (buf, entry)` 写入打包结果。
+   需要子任务写入时指定 `writable=True`。多份缓冲区可使用 `contextlib.ExitStack` 管理。
+3. 可调用 `job.snapshot_ready()` 提前获得子任务 ID。此时子任务停在 `WAIT_DATA`。
+   所有数据就绪后，在缓冲区上下文内调用
+   `job.ready_and_wait({"buffers": {"weights": entry}})`。清单还可附带形状、类型和布局等
+   JSON 元数据，大小上限为 1 MiB。调度器检查共享内存的来源、长度和配额，再让子任务排卡。
+   模型代码负责校验布局。上下文要保持到 `ready_and_wait` 返回。
+4. 子任务用 `job.manifest()["buffers"]` 取清单，用 `with job.attach(entry) as buf` 映射。
+   使用完毕且异步上传结束后才关闭映射。设备阶段不要回退到读盘或重新打包。
+   子任务退出并释放设备后，调度器等待所有通过 `attach()` 建立的映射关闭，再通知父任务
+   回收并归还配额。原始文件始终由用户管理。绕过接口直接打开描述符的外部引用无法跟踪。
+
+`--memory` 需覆盖同时存活的快照、临时副本、打包结果和输出。每个共享缓冲区按系统页
+向上取整，KiB、MiB、GiB、TiB 按 1024 进制换算。队列控制预约总量，Python 接口检查
+本进程分配的共享缓冲区和发布的清单。其他内存分配仍须由应用控制，管理员应给系统和其他进程留出余量。
+
+| 选项 | 默认秒数 | 计时阶段 |
+| --- | ---: | --- |
+| `--memory-timeout` | 600 | 等内存配额 |
+| `--prepare-timeout` | 300 | 读取、打包和发布 |
+| `--timeout` | 600 | 数据就绪后排卡，直到调度器认领 |
+| `--max-time` | 300 | 启动设备进程，含等锁、上传和执行 |
+
+各阶段独立计时，0 表示用户不限时。设备执行仍受服务器和用户上限约束。
+省略 `--run` 会异步返回父 ID。重连不会重置时限。
+
+- `--list` 最初显示一个内存父任务，创建子任务后显示两行，结束后合并为一条历史。
+  `--find` 对每次提交只返回父 ID。设备统计用子 ID 查询。
+- `--status` 可用任一 ID 查询两个阶段。`--wait` 父 ID 等到回收完成，子 ID 只等设备阶段结束。
+  `--log` 父 ID 展示两个阶段的日志，子 ID 只展示设备日志。
+- 认领前用 `--cancel`，运行中用 `--kill`，任一 ID 都作用于整次提交。
+  `RELEASING` 且 `waiting_for_readers=true` 表示仍有读取者持有映射。
+
 ### 占卡任务的粒度
 
 一次占卡任务尽量短，只做真正要用卡的上板步骤；编译、装依赖、生成输入、汇总结果
 放在任务外（必须排队时用 `--no-device`）。同配置的相关用例可以在一次上板里连续
 跑完；长跑或整套 benchmark 不要一直占卡。
 
-调度器会在整个提交进程存活期间保留卡；进程内部释放 runtime/device handle 不会
+调度器会在设备命令执行期间保留卡。进程内部释放 runtime/device handle 不会
 提前归还调度资源。
 
 ```bash

@@ -26,6 +26,11 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 [[ "$(readlink -f "$BIN_DIR/pypto-setup")" == "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -x "$INSTALL_ROOT/app/task-submit" ]]
 [[ -f "$INSTALL_ROOT/app/monitor.py" ]]
+for module in task_staging staging_store staging_worker staging_scheduler staging submit_limits; do
+    [[ -f "$INSTALL_ROOT/app/$module.py" ]]
+done
+grep -q '^MEMORY_BUDGET=0 ' "$INSTALL_ROOT/config/taskqueue.conf"
+grep -q '^MAX_STAGING_CONCURRENT=2 ' "$INSTALL_ROOT/config/taskqueue.conf"
 [[ -x "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -f "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md" ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md")" == 644 ]]

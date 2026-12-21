@@ -14,6 +14,15 @@ cmake --build build -j 8 &&
 
 Run hardware prechecks (`npu-smi`, DCMI, or ACL initialization) inside the same allocation as the test. If the runtime requires on-device JIT compilation, identify that step explicitly.
 
+## Optional weight staging
+
+On a host with `MEMORY_BUDGET` enabled, a workload using `task_staging` can
+submit once with `--memory SIZE --prepare 'python replay.py prepare' --device auto --run 'python replay.py run --device "$TASK_DEVICE"'`.
+Keep compilation outside this submission. The preparation command is CPU-only.
+Publish the completed buffers with `ready_and_wait()` and map them with `attach()`
+in the device command. Only the ready child queues for cards. Wait on the
+parent ID for full cleanup. See the repository's `examples/staged_weights.py`.
+
 ## Use the allocated cards
 
 - `--device auto` requests one card. Add `--device-num N` for multiple cards. The queue locks them and sets `TASK_DEVICE` to their physical IDs, for example `3` or `2,3`.
