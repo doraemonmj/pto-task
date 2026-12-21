@@ -129,7 +129,10 @@ class StagingTests(StagingFixture):
         self.assertFalse(list((self.state / "running").glob("task_*")))
         self.assertFalse(list((self.state / "pending").glob("task_*")))
         self.assertEqual(self.call("--find", "case.py").splitlines(), sorted([first, second, third]))
-        self.assertIn("WAIT_DATA", self.call("--list"))
+        listing = self.call("--list")
+        self.assertIn("WAIT_DATA", listing)
+        self.assertIn("内存预算：16 KiB", listing)
+        self.assertRegex(listing, r"已预约：16 KiB +剩余额度：0 B")
         (self.root / "pause-two").unlink()
         self.wait_phase(second, "DONE")
         self.assertFalse((self.root / "running-one").exists())
@@ -148,6 +151,7 @@ class StagingTests(StagingFixture):
         self.assertEqual(self.call("--find", "case.py"), task)
         listing = self.call("--list")
         self.assertIn(f"[RUNNING parent={task}]", listing)
+        self.assertRegex(listing, r"已预约：8 KiB +剩余额度：8 KiB")
         self.assertNotIn("@task_", listing)
         self.call("--kill", task)
         self.assertEqual(self.wait_phase(task, "DONE")["reason"], "user_cancel")
@@ -251,6 +255,29 @@ class StagingTests(StagingFixture):
         self.wait_phase(job, "DONE")
         (self.state / "maintenance").unlink()
 
+    def test_full_budget_reusable_after_each_exit(self):
+        self.start_daemon()
+        for key, code in (("normal", 0), ("cancel", 143), ("timeout", 124)):
+            with self.subTest(key=key):
+                pause = self.root / ("pause-" + key)
+                pause.touch()
+                timeout = "3" if key == "timeout" else "30"
+                job = self.call(*self.args(key, "--memory", "16KiB", "--prepare-timeout", timeout))
+                self.wait_for(lambda: self.state_of(job).get("child"))
+                next_job = self.call(*self.args("after-" + key, "--memory", "16KiB"))
+                self.wait_phase(next_job, "WAIT_MEMORY")
+                self.assertRegex(self.call("--list"), r"已预约：16 KiB +剩余额度：0 B")
+                if key == "normal":
+                    pause.unlink()
+                elif key == "cancel":
+                    self.call("--cancel", job)
+                self.assertEqual(self.wait_phase(job, "DONE")["code"], code)
+                self.assertEqual(self.wait_phase(next_job, "DONE")["code"], 0)
+                self.assertRegex(self.call("--list"), r"已预约：0 B +剩余额度：16 KiB")
+                for finished in (job, next_job):
+                    self.assertFalse((self.stage / "jobs" / finished).exists())
+                    self.assertFalse((self.stage / "active" / finished).exists())
+
     def test_extra_consumer_delays_quota_but_not_card(self):
         self.start_daemon()
         (self.root / "hold-reader").touch()
@@ -288,6 +315,7 @@ with job.attach(job.manifest()['buffers']['input']) as weights:
         self.wait_phase(queued, "WAIT_MEMORY")
         self.call("--device", "0", "--run", "echo still-available")
         self.assertTrue(self.state_of(job)["waiting_for_readers"])
+        self.assertRegex(self.call("--list"), r"已预约：16 KiB +剩余额度：0 B")
         self.assertFalse((self.root / "released-reader").exists())
         (self.root / "close-reader").touch()
         self.assertEqual(observer.wait(timeout=5), 0)

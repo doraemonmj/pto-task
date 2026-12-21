@@ -68,15 +68,14 @@ def load_policy(path):
 
 
 def show_policy(base, users):
-    print("全局提交限流：" + ("开启" if base.enabled else "关闭"))
     if base.enabled:
-        rate = base.max_submits_per_minute
-        print("全局提交频率上限：" + (f"{rate} 次/分钟" if rate else "不限"))
-        print("全局排队数量上限：" + (f"{base.max_pending} 个" if base.max_pending else "不限"))
+        rate = f"{base.max_submits_per_minute} 次/分钟" if base.max_submits_per_minute else "不限"
+        pending = f"{base.max_pending} 个" if base.max_pending else "不限"
+        print(f"开启\t提交频率：{rate}\t排队上限：{pending}")
+    else:
+        print("关闭")
     if users:
-        print("用户限流例外：")
-        for user, limits in sorted(users.items()):
-            print(f"  {user}  {limits.describe()}")
+        print("、".join(f"{user}（{limits.describe()}）" for user, limits in sorted(users.items())))
 
 
 class LimitExceeded(Exception):

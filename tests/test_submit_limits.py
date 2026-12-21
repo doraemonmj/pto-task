@@ -68,13 +68,13 @@ class SubmitLimitsTests(unittest.TestCase):
         return task_id
 
     def test_default_and_preserved_config(self):
-        self.assertIn("全局提交限流：关闭", self.cli("--list").stdout)
-        self.assertNotIn("用户限流例外", self.cli("--list").stdout)
+        self.assertIn("提交限制 │ 关闭", self.cli("--list").stdout)
+        self.assertNotIn("例外用户：", self.cli("--list").stdout)
         self.cli("true")
         self.assertFalse(any((self.state / "locks").glob("submit-*")))
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\n")
         subprocess.run(self.install, check=True, stdout=subprocess.DEVNULL, env=self.install_env)
-        self.assertIn("全局排队数量上限：1 个", self.cli("--list").stdout)
+        self.assertIn("排队上限：1 个", self.cli("--list").stdout)
         self.env["GITHUB_ACTIONS"] = "true"
         rejected = self.cli("--run", "true", code=75)
         self.assertEqual(rejected.stdout, "")
@@ -85,8 +85,8 @@ class SubmitLimitsTests(unittest.TestCase):
     def test_enabling_installed_defaults(self):
         self.policy.write_text(self.initial.replace("\nenabled = false\n", "\nenabled = true\n", 1))
         listed = self.cli("--list").stdout
-        self.assertIn("全局提交频率上限：3 次/分钟", listed)
-        self.assertIn("全局排队数量上限：6 个", listed)
+        self.assertIn("提交频率：3 次/分钟", listed)
+        self.assertIn("排队上限：6 个", listed)
         for _ in range(3):
             self.cli("true")
         self.assertIn("提交频率已达上限", self.cli("true", alias=True, code=75).stderr)
@@ -119,18 +119,20 @@ max_submits_per_minute = 0
 max_pending = 0
 """)
         listed = self.cli("--list").stdout
-        for line in ("全局提交限流：开启", "全局提交频率上限：2 次/分钟", "全局排队数量上限：1 个",
-                     "用户限流例外：", f"{USER}  不限流", "fast  2 次/分钟，最多排队 20 个",
-                     "slow  提交频率不限，最多排队 1 个", "dev.ops  2 次/分钟，排队数量不限"):
-            self.assertIn(line, listed)
+        lines = listed.splitlines()
+        pos = next(i for i, line in enumerate(lines) if "提交限制 │" in line)
+        self.assertRegex(lines[pos], r"提交限制 │ 开启 +提交频率：2 次/分钟 +排队上限：1 个$")
+        row = lines[pos + 1]
+        self.assertTrue(row.startswith("           │ 例外用户："))
+        for entry in (f"{USER}（不限流）", "fast（2 次/分钟，最多排队 20 个）",
+                      "slow（提交频率不限，最多排队 1 个）", "dev.ops（2 次/分钟，排队数量不限）"):
+            self.assertIn(entry, row)
         for _ in range(3):
             self.cli("true")
         self.policy.write_text(f'[default]\nenabled = false\nmax_pending = 3\n'
                                f'[users."{USER}"]\nenabled = true\nmax_submits_per_minute = 0\n')
         listed = self.cli("--list").stdout
-        self.assertIn("全局提交限流：关闭", listed)
-        self.assertNotIn("全局排队数量上限", listed)
-        self.assertIn(f"{USER}  提交频率不限，最多排队 3 个", listed)
+        self.assertIn(f"提交限制 │ 关闭\n           │ 例外用户：{USER}（提交频率不限，最多排队 3 个）", listed)
         self.cli("true", code=75)
 
     def test_project_python_does_not_break_submission(self):
@@ -138,10 +140,10 @@ max_pending = 0
         shadow.write_text("#!/bin/sh\nexit 91\n")
         shadow.chmod(0o755)
         self.env["PATH"] = f"{self.state}:{self.env['PATH']}"
-        self.assertIn("全局提交限流：关闭", self.cli("--list").stdout)
+        self.assertIn("提交限制 │ 关闭", self.cli("--list").stdout)
         self.cli("true")
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\n")
-        self.assertIn("全局排队数量上限：1 个", self.cli("--list", alias=True).stdout)
+        self.assertIn("排队上限：1 个", self.cli("--list", alias=True).stdout)
         self.cli("true", code=75)
 
     def test_install_repairs_private_policy_but_rejects_hard_links(self):
@@ -289,5 +291,5 @@ max_pending = 0
             self.policy.write_text("[default]\n" + value + "\n")
             self.assertIn("配置无效", self.cli("true", code=1).stderr)
             self.assertEqual(list(self.pending.iterdir()), [])
-        self.assertIn("全局提交限流：配置异常", self.cli("--list").stdout)
+        self.assertIn("提交限制 │ 配置异常", self.cli("--list").stdout)
         self.assertIn("Pending", self.cli("--list").stdout)

@@ -37,8 +37,8 @@ EXIT_CODE=0
 EOF
 submitter_tag="[user=$(id -un)]"
 TASKQUEUE_CONF="$TEST_ROOT/config/taskqueue.conf" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
-grep -Fxq '默认运行时长上限：3 分钟' "$TEST_ROOT/list.out"
-grep -Fxq '例外用户：alice（60 分钟）、bob（不限时）' "$TEST_ROOT/list.out"
+grep -Fxq '  运行时长 │ 默认上限：3 分钟' "$TEST_ROOT/list.out"
+grep -Fxq '           │ 例外用户：alice（60 分钟）、bob（不限时）' "$TEST_ROOT/list.out"
 grep -F "$queue_id" "$TEST_ROOT/list.out" | grep -Fq "$submitter_tag"
 grep -F "$listed_running" "$TEST_ROOT/list.out" | grep -Fq '[user=sample-user]'
 grep -F "$done_id" "$TEST_ROOT/list.out" | grep -Eq '[[:space:]]18s[[:space:]]'
@@ -283,7 +283,7 @@ reload_caps "  MAX_TIME_HARD_CAP_BY_USER='$owner=5'"$'\n'
 cap_test 0
 grep -Fq '(max_time=5s)' "$daemon_logs/taskqueue.log"
 TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
-grep -Fxq "例外用户：$owner（5 秒）" "$TEST_ROOT/list.out"
+grep -Fxq "           │ 例外用户：$owner（5 秒）" "$TEST_ROOT/list.out"
 
 # Invalid overrides retain the last valid caps, while the independent runtime
 # device whitelist must still pick up a removal in the same SIGHUP.
@@ -299,7 +299,7 @@ reload_caps "MAX_TIME_HARD_CAP_BY_USER='$owner=0'"
 cap_test 0
 grep -Fq '(max_time=0s)' "$daemon_logs/taskqueue.log"
 TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
-grep -Fxq "例外用户：$owner（不限时）" "$TEST_ROOT/list.out"
+grep -Fxq "           │ 例外用户：$owner（不限时）" "$TEST_ROOT/list.out"
 reload_caps ""
 if cap_test 18446744073709551616; then echo 'expected host cap to expire' >&2; exit 1; fi
 grep -Fq '任务超时 (1s)' "$TEST_ROOT/cap.out"

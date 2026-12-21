@@ -26,6 +26,11 @@ TRANSITIONS = {
 RECORD_ERRORS = (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError)
 
 
+def reserved_bytes(jobs):
+    """Hold each admission through release, including device queue time."""
+    return sum(j["reserved"] for j in jobs if j["phase"] != "WAIT_MEMORY")
+
+
 def size(value):
     match = re.fullmatch(r"([1-9][0-9]{0,18})([KMGT]?)(?:i?B)?", value, re.I)
     if not match:
@@ -235,7 +240,7 @@ class StageStore:
             return "WAIT_DEVICE"
         return "WAIT_DATA"
 
-    def load_visible(self):
+    def load_visible(self, unreadable=None):
         names = set(self.inbox())
         names.update(p.name for p in self.active.glob("task_*"))
         for job in sorted(names):
@@ -244,6 +249,8 @@ class StageStore:
                 if j["phase"] != "DONE":
                     yield j
             except RECORD_ERRORS:
+                if unreadable is not None:
+                    unreadable.add(job)
                 print(f"staging state unavailable: {job}", file=sys.stderr)
 
     def save(self, j):

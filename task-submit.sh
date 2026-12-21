@@ -45,6 +45,8 @@ PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
 unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET TASK_RETENTION_DAYS USAGE_MONITOR_ENABLED
+unset MAX_STAGING_CONCURRENT MAX_CONCURRENT MAX_CONCURRENT_8_CARD_TASKS AUTO_CLEAN_ENABLED MAX_TIME_HARD_CAP
+MEMORY_BUDGET=auto
 if [ -f "$CONF_FILE" ]; then
     source "$CONF_FILE"
 fi
@@ -201,8 +203,15 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
     汇总结果放在任务外（必须排队时用 --no-device）；同配置的相关用例可以在
     一次上板里连续跑完；长跑或整套 benchmark 不要一直占卡。
 
-  给 AI 助手: 运行 task-submit --skill 读取用卡操作规范。编译、生成输入等准备先在
-  占卡外完成，只提交真正要用卡的上板步骤。
+  AI 助手可运行 task-submit --skill 查看用卡规范，或用 task-submit --skill staging
+  查看本机内存预算、父子任务脚本写法和提交示例。
+
+父子任务（按需使用）
+  权重需要常驻主机内存等卡时，一次提交两个入口。父任务读权重时不占卡，
+  调用 task_staging.ready_and_wait() 发布数据后才排卡。每个父任务最多有一个
+  设备子任务。加 --device-num N 可让这个子任务使用多张卡。
+  task-submit --memory 80GiB --prepare 'python replay.py prepare' \
+    --device auto --run 'python replay.py run --device "$TASK_DEVICE"'
 
 提交:
   task-submit --no-device --run "command"      不占卡执行（编译 / CPU 测试）
@@ -216,6 +225,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
 查询:
   task-submit --version                        显示已安装源码 revision
   task-submit --skill                          输出用卡操作规范（供 AI 助手读取）
+  task-submit --skill staging                  只看权重准备和父子任务用法
   task-submit --monitor --json                  整机只读资源快照（所有提交用户）
   task-submit --wait <task-id>                 等待任务完成并实时输出日志
   task-submit --timeout N --wait <task-id>     自定义排队超时(秒，默认 600)
@@ -242,7 +252,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   时长不超过 30 秒的任务。采样仅供参考，不参与调度和权威卡时统计。
 
 管理:
-  task-submit --list                           列出所有任务、全局提交限流和用户例外
+  task-submit --list                           查看调度、父子任务内存预算、提交限制、日志清理及队列
   超过提交频率或排队数量上限时返回 75，不入队；--run 也不会进入等待。
   task-submit --priority [list]                查看优先排队授权及剩余时间
   sudo task-submit --priority grant <user> [--days N]  授权优先排队（默认/最多 14 天）
@@ -261,7 +271,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   --no-device     不分配 NPU 卡（默认行为，写出来更明确）。与 --device-num 同用会报错；
                   也别和 --device 混写（后写的生效）
   --prepare CMD   先在主机准备数据，通知就绪后再排设备；需要 --memory 和设备请求
-  --memory SIZE   本次主机内存峰值预约，例如 80GiB；需服务器配置 MEMORY_BUDGET
+  --memory SIZE   本次主机内存峰值预约，例如 80GiB；父子任务默认启用，MEMORY_BUDGET=0 可关闭
   --memory-timeout N  等配额上限，默认 600 秒；0 不限
   --prepare-timeout N 主机准备上限，默认 300 秒；0 不限。进入等卡后停止计时
   --timeout N     设置排队等待超时(秒)，任务运行后不再计时；0=一直等
@@ -322,7 +332,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   sudo task-submit --maintenance on "升级 CANN 驱动"
   sudo task-submit --maintenance off
 EOF
-    exit 1
+    exit "${1:-1}"
 }
 
 # 防止嵌套提交（在 task-daemon 内部禁止再次提交）
@@ -2420,37 +2430,84 @@ format_runtime_cap() {
     fi
 }
 
-show_queue_config() {
-    local seconds="${MAX_TIME_HARD_CAP:-0}" policy="${SCHEDULER_MODE:-backfill}"
-    local entry separator=""
-    echo "${C_BOLD}=== 配置 ===${C_RESET}"
+# The padded columns contain only ASCII and full-width Chinese text.
+# Keep free-form user lists in the final column, without truncation.
+config_row() {
+    local LC_ALL=C.UTF-8 field cells padding width=22
+    printf '  %s │ ' "${1:-        }"
+    shift
+    while (( $# > 1 )); do
+        field=$1
+        cells=${field//[! -~]/xx}
+        padding=$((width - ${#cells}))
+        (( padding >= 2 )) || padding=2
+        printf '%s%*s' "$field" "$padding" ''
+        width=24
+        shift
+    done
+    printf '%s\n' "$1"
+}
+
+show_runtime_limits() {
+    local seconds="${MAX_TIME_HARD_CAP:-0}" entry exceptions=""
     if [[ "$seconds" =~ ^[0-9]+$ ]]; then
-        printf '默认运行时长上限：%s\n' "$(format_runtime_cap "$seconds")"
+        config_row 运行时长 "默认上限：$(format_runtime_cap "$seconds")"
     else
-        echo '运行时长上限配置无效'
+        config_row 运行时长 '默认上限配置异常'
     fi
     if [[ -n "${MAX_TIME_HARD_CAP_BY_USER:-}" ]]; then
         if source "$SCRIPT_DIR/schedulers/_runtime_caps.sh" && parse_user_runtime_caps "$MAX_TIME_HARD_CAP_BY_USER"; then
-            printf '例外用户：'
             for entry in "${USER_RUNTIME_CAPS[@]}"; do
-                printf '%s%s（%s）' "$separator" "${entry%%=*}" "$(format_runtime_cap "${entry#*=}")"
-                separator='、'
+                exceptions+="${exceptions:+、}${entry%%=*}（$(format_runtime_cap "${entry#*=}")）"
             done
-            printf '\n'
+            config_row "" "例外用户：$exceptions"
         else
-            echo '例外用户配置无效'
+            config_row "" '例外用户配置异常'
         fi
     fi
-    case "$policy" in
-        backfill) policy="回填调度" ;;
-        pool_aware_reservation) policy="卡池预约调度" ;;
-    esac
-    printf '当前策略：%s\n' "$policy"
-    if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
-        run_submit_limits show || echo '全局提交限流：配置异常'
+}
+
+show_submission_limits() {
+    local policy exceptions
+    local -a fields
+    if [[ ! -e "$SUBMIT_LIMITS_FILE" && ! -L "$SUBMIT_LIMITS_FILE" ]]; then
+        config_row 提交限制 关闭
+    elif policy=$(run_submit_limits show); then
+        IFS=$'\t' read -ra fields <<< "$policy"
+        config_row 提交限制 "${fields[@]}"
+        if [[ "$policy" == *$'\n'* ]]; then
+            exceptions=${policy#*$'\n'}
+            config_row "" "例外用户：$exceptions"
+        fi
     else
-        echo '全局提交限流：关闭'
+        config_row 提交限制 配置异常
     fi
+}
+
+show_queue_config() {
+    local slots="${MAX_STAGING_CONCURRENT:-2}" cap="${MAX_CONCURRENT_8_CARD_TASKS:-0}"
+    local total used remaining available
+    [[ "$slots" == 0 ]] && slots=不限 || slots+=" 个"
+    [[ "$cap" == 0 ]] && cap=不限
+    echo "${C_BOLD}=== 配置 ===${C_RESET}"
+    config_row 任务并发 "最大并发：${MAX_CONCURRENT:-1}" "8 卡并发：$cap"
+    show_runtime_limits
+    show_submission_limits
+    if [[ "${MEMORY_BUDGET:-0}" == 0 ]]; then
+        config_row 父子任务 关闭
+    else
+        IFS=$'\t' read -r total used remaining available <<< "$1"
+        if [[ -n "$available" ]]; then
+            config_row 父子任务 开启 "准备并发：$slots" "内存预算：$total"
+            config_row "" "已预约：$used" "剩余额度：$remaining" "系统可用：$available"
+        else
+            config_row 父子任务 "$total"
+        fi
+    fi
+    case "${AUTO_CLEAN_ENABLED:-true}" in
+        1|true|TRUE|yes|YES|on|ON) config_row 日志清理 开启 "保留时间：${TASK_RETENTION_DAYS-7} 天" ;;
+        *) config_row 日志清理 关闭 ;;
+    esac
     echo
 }
 
@@ -2458,7 +2515,9 @@ show_queue_config() {
 list_tasks() {
     local has_any=false
 
-    show_queue_config
+    local -a stage_rows=()
+    mapfile -t stage_rows < <(stage_cli list --budget="${MEMORY_BUDGET:-0}")
+    show_queue_config "${stage_rows[0]:-内存预算：读取失败}"
     show_device_occupancy
 
     # 维护模式横幅
@@ -2472,9 +2531,9 @@ list_tasks() {
 
     show_priority_banner
     local -A child_phases=()
-    if [[ -d "$STAGE_DIR" ]] || compgen -G "$PENDING_DIR/stage_task_*" >/dev/null; then
+    if (( ${#stage_rows[@]} > 1 )); then
         local row
-        while IFS= read -r row; do
+        for row in "${stage_rows[@]:1}"; do
             if [[ "$row" =~ ^@(task_[0-9]{8}_[0-9]{6}_[0-9]+)[[:space:]](STARTING|RUNNING)$ ]]; then
                 child_phases["${BASH_REMATCH[1]}"]=${BASH_REMATCH[2]}
                 continue
@@ -2484,7 +2543,7 @@ list_tasks() {
                 has_any=true
             fi
             printf '%s\n' "$row"
-        done < <(stage_cli list)
+        done
     fi
 
     # Pending
@@ -2647,7 +2706,18 @@ case "${1:-}" in
             echo "${C_DIM}提示: 用 sudo bash setup.sh 重新安装，或从仓库 skills/pto-task-operations/SKILL.md 读取${C_RESET}" >&2
             exit 1
         fi
-        exec cat "$skill_file"
+        case "${2:-}" in
+            "") exec cat "$skill_file" ;;
+            staging)
+                printf 'MEMORY_BUDGET=%s (client configuration, 0 disables staging)\n\n' "${MEMORY_BUDGET:-0}"
+                # Keep the concise view and the full skill in sync.
+                exec awk '
+                    /^## / { show = ($0 == "## Optional weight staging") }
+                    show { print; found = 1 }
+                    END { if (!found) exit 1 }
+                ' "$skill_file" ;;
+            *) echo "用法: task-submit --skill [staging]" >&2; exit 1 ;;
+        esac
         ;;
     --wait)
         [[ -z "${2:-}" ]] && usage
@@ -2719,7 +2789,10 @@ case "${1:-}" in
         shift
         priority_cmd "${@:-list}"
         ;;
-    --help|-h|"")
+    --help|-h)
+        usage 0
+        ;;
+    "")
         usage
         ;;
     *)
