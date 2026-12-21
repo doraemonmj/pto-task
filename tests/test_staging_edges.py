@@ -3,6 +3,7 @@
 import contextlib
 import errno
 import fcntl
+import io
 import mmap
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from unittest import mock
 
 from test_staging import StagingFixture
 import task_staging as sdk
-from staging import memory_budget
+from staging import memory_budget, memory_summary
 from staging_store import size
 from staging_worker import identity
 
@@ -32,6 +33,33 @@ class MemoryBudgetTests(unittest.TestCase):
         self.assertEqual(memory_budget("512GiB"), 512 << 30)
         with self.assertRaises(ValueError):
             size("auto")
+
+    def test_available_memory_refreshes_without_changing_reservations(self):
+        snapshots = [
+            io.StringIO(f"MemFree: 1024 kB\nMemAvailable:   {available} kB\n")
+            for available in (768 << 20, 1536, 0)
+        ]
+        with mock.patch("staging.open", side_effect=snapshots) as open_meminfo:
+            for available in ("768 GiB", "1.5 MiB", "0 B"):
+                self.assertEqual(
+                    memory_summary("256GiB", 64 << 30).split("\t"),
+                    ["256 GiB", "64 GiB", "192 GiB", available],
+                )
+            self.assertEqual([call.args[0] for call in open_meminfo.call_args_list], ["/proc/meminfo"] * 3)
+
+    def test_unavailable_meminfo_preserves_budget_and_reservations(self):
+        failures = {
+            "unreadable": PermissionError(),
+            "missing": io.StringIO("MemFree: 1024 kB\n"),
+            "empty": io.StringIO("MemAvailable:\n"),
+            "invalid": io.StringIO("MemAvailable: bad kB\n"),
+        }
+        for case, result in failures.items():
+            with self.subTest(case=case), mock.patch("staging.open", side_effect=[result]):
+                self.assertEqual(
+                    memory_summary("512GiB", 64 << 20).split("\t"),
+                    ["512 GiB", "64 MiB", "511.94 GiB", "未知"],
+                )
 
 
 class StorageEdges(unittest.TestCase):
@@ -512,6 +540,7 @@ exec /usr/bin/mv "$@"
         small = self.call(*self.args("small", "--memory", "8192"))
         self.wait_phase(small, "WAIT_MEMORY")
         self.assertEqual(self.state_of(large)["reserved"], 16384)
+        self.assertRegex(self.call("--list"), r"已预约：16 KiB +剩余额度：0 B")
         (self.root / "pause-large").unlink()
         self.assertEqual(self.wait_phase(large, "DONE")["code"], 0)
         self.assertEqual(self.wait_phase(small, "DONE")["code"], 0)

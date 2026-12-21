@@ -2,22 +2,19 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -e "$REPO_DIR/runtime" ]]; then
-    echo "error: $REPO_DIR/runtime already exists; refusing to overwrite source-mode state" >&2
-    exit 1
-fi
 TEST_ROOT="$(mktemp -d)"
-trap 'rm -rf "$TEST_ROOT" "$REPO_DIR/runtime"' EXIT
+trap 'rm -rf "$TEST_ROOT"' EXIT
 
-STATE_DIR="$REPO_DIR/runtime/state"
-LOGS_DIR="$REPO_DIR/runtime/logs"
+export TASKQUEUE_CONF="$TEST_ROOT/config/taskqueue.conf"
+STATE_DIR="$TEST_ROOT/state"
+LOGS_DIR="$TEST_ROOT/logs"
 PTOAS_BASE="$TEST_ROOT/ptoas"
-mkdir -p "$REPO_DIR/runtime/config" "$STATE_DIR/pending" "$STATE_DIR/locks" \
+mkdir -p "$TEST_ROOT/config" "$STATE_DIR/pending" "$STATE_DIR/locks" \
     "$LOGS_DIR" "$PTOAS_BASE/0.54/bin"
 printf '#!/usr/bin/env bash\n' > "$PTOAS_BASE/0.54/bin/ptoas"
 chmod 755 "$PTOAS_BASE/0.54/bin/ptoas"
 install -m 666 /dev/null "$STATE_DIR/locks/update-reservation.lock"
-cat > "$REPO_DIR/runtime/config/taskqueue.conf" <<EOF
+cat > "$TASKQUEUE_CONF" <<EOF
 STATE_DIR="$STATE_DIR"
 LOGS_DIR="$LOGS_DIR"
 MAX_CONCURRENT=1
