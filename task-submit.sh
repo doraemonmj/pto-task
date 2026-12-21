@@ -44,7 +44,7 @@ unset PTOAS_BASE
 PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
-unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET
+unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET TASK_RETENTION_DAYS USAGE_MONITOR_ENABLED
 if [ -f "$CONF_FILE" ]; then
     source "$CONF_FILE"
 fi
@@ -98,12 +98,13 @@ stage_cli() {
 is_staged() {
     local id=$1
     [[ -f "$PENDING_DIR/stage_$id" || -f "$STAGE_DIR/active/$id" ||
-       -f "$STAGE_DIR/history/$id" || -f "$STAGE_DIR/children/$id" ]]
+       -f "$STAGE_DIR/history/$id" || -f "$STAGE_DIR/children/$id" ||
+       -f "$STATE_DIR/archive/${id:5:8}/$id.parent" || -f "$STATE_DIR/archive/${id:5:8}/$id.child" ]]
 }
 LOCK_DEVICE=""
 DEVICE_NUM=""
 RUN_MODE=false
-CLEAN_DAYS=1
+CLEAN_DAYS=${TASK_RETENTION_DAYS-7}
 MAX_TIME=300    # 任务最大执行时间（秒），0=不限
 MAX_CONCURRENT_8_CARD_TASKS=${MAX_CONCURRENT_8_CARD_TASKS:-0}
 INTERACTIVE=false # --interactive 交互式模式
@@ -248,7 +249,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   sudo task-submit --priority revoke <user>    立即撤销授权
   task-submit --cancel <task-id>               取消尚未执行的任务
   task-submit --kill <task-id>                 取消排队任务或终止运行任务（含其他用户）
-  task-submit --clean [--days N]               清理 N 天前的过期任务（默认 1，含 done 和 pending）
+  task-submit --clean [--days N]               按天归档完成记录和日志，超过 N 天删除（默认 7，不清排队任务）
   task-submit --maintenance [on|off|status]    维护模式管理
   task-submit --find <子串>                     按完整命令匹配，只输出 task-id（供脚本/CI 用）
                                                --list 的命令列会被截断，不可用于脚本匹配
@@ -1647,13 +1648,54 @@ EOF
     echo "$task_id"
 }
 
+# Resolve live paths first. The ID date also handles jobs spanning midnight.
+result_path() {
+    local id=$1
+    [[ -f "$DONE_DIR/$id" || -f "$STATE_DIR/archive/${id:5:8}/$id" ]]
+}
+
+# Open the file before streaming anything. A rename can invalidate a path
+# selected by an earlier existence check, but an open descriptor stays valid.
+open_history() {
+    local id=$1 primary=$2 suffix=$3 path
+    for path in "$primary/$id$suffix" "$STATE_DIR/archive/${id:5:8}/$id$suffix"; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        if { exec {history_fd}<"$path"; } 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
+result_code() {
+    local history_fd field value
+    open_history "$1" "$DONE_DIR" "" || return 1
+    while IFS='=' read -r field value; do
+        if [[ "$field" == EXIT_CODE ]]; then
+            exec {history_fd}<&-
+            [[ "$value" =~ ^[0-9]+$ ]] || return 1
+            printf '%s' "$value"
+            return 0
+        fi
+    done <&"$history_fd"
+    exec {history_fd}<&-
+    return 1
+}
+
+print_log() {
+    local history_fd rc
+    open_history "$1" "$LOGS_DIR" .log || return 1
+    cat <&"$history_fd"
+    rc=$?
+    exec {history_fd}<&-
+    return "$rc"
+}
+
 # 查看任务状态
 get_status() {
     local task_id="$1"
     validate_task_id "$task_id"
-    if [[ -f "$DONE_DIR/$task_id" ]]; then
+    if result_path "$task_id"; then
         local exit_code
-        exit_code=$(grep "^EXIT_CODE=" "$DONE_DIR/$task_id" | cut -d= -f2-)
+        exit_code=$(result_code "$task_id") || exit 1
         if [[ "$exit_code" == "0" ]]; then
             echo "${C_GREEN}completed (exit=0)${C_RESET}"
         else
@@ -1672,10 +1714,7 @@ get_status() {
 show_log() {
     local task_id="$1"
     validate_task_id "$task_id"
-    local log_file="$LOGS_DIR/${task_id}.log"
-    if [[ -f "$log_file" ]]; then
-        cat "$log_file"
-    else
+    if ! print_log "$task_id"; then
         echo "${C_DIM}日志不存在（任务可能尚未开始执行）${C_RESET}" >&2
         exit 1
     fi
@@ -1715,7 +1754,7 @@ wait_task() {
     _wait_cleanup() {
         # Persist before stopping log/stdin helpers: a second signal may kill
         # the client while those helpers are being reaped.
-        if [[ ! -f "$DONE_DIR/$task_id" ]]; then
+        if ! result_path "$task_id"; then
             request_task_cancel "$task_id" signal || {
                 echo "错误: 无法写入终止请求: $task_id" >&2
                 exit "$_sig_exit"
@@ -1731,7 +1770,7 @@ wait_task() {
             echo "${C_YELLOW}已发送终止请求: $task_id，等待确认...${C_RESET}" >&2
             local w=0
             while [[ $w -lt 5 ]]; do
-                if [[ -f "$DONE_DIR/$task_id" ]]; then
+                if result_path "$task_id"; then
                     echo "${C_GREEN}任务已终止${C_RESET}" >&2
                     exit "$_sig_exit"
                 fi
@@ -1756,7 +1795,7 @@ wait_task() {
     # 继续等待执行结果，不把运行中的任务误报为排队超时。
     _wait_queue_timeout() {
         if ! remove_pending_task "$task_id"; then
-            if [[ -f "$RUNNING_DIR/$task_id" || -f "$DONE_DIR/$task_id" ]]; then return 0; fi
+            if [[ -f "$RUNNING_DIR/$task_id" ]] || result_path "$task_id"; then return 0; fi
             echo "${C_RED}错误: 排队超时，但无法取消任务: $task_id${C_RESET}" >&2
             trap - INT TERM HUP
             exit 1
@@ -1768,10 +1807,10 @@ wait_task() {
     }
 
     # 快速检查：任务是否已经完成
-    if [[ -f "$DONE_DIR/$task_id" ]]; then
-        [[ -f "$log_file" ]] && cat "$log_file"
+    if result_path "$task_id"; then
         local exit_code
-        exit_code=$(grep "^EXIT_CODE=" "$DONE_DIR/$task_id" | cut -d= -f2-)
+        exit_code=$(result_code "$task_id") || exit 1
+        print_log "$task_id" || :
         echo "=== 任务已完成 (exit=$exit_code) ==="
         trap - INT TERM HUP
         exit "${exit_code:-1}"
@@ -1780,9 +1819,9 @@ wait_task() {
     local submit_user
     submit_user=$(stat -c %U -- "$PENDING_DIR/$task_id" 2>/dev/null) || submit_user=""
     echo "${C_DIM}等待任务执行: $task_id${submit_user:+ [user=$submit_user]} (Ctrl+C 终止任务)${C_RESET}" >&2
-    while [[ ! -f "$log_file" && ! -f "$DONE_DIR/$task_id" ]]; do
-        if [[ ! -f "$PENDING_DIR/$task_id" && ! -f "$RUNNING_DIR/$task_id" &&
-              ! -f "$DONE_DIR/$task_id" ]]; then
+    while [[ ! -f "$log_file" ]] && ! result_path "$task_id"; do
+        if [[ ! -f "$PENDING_DIR/$task_id" && ! -f "$RUNNING_DIR/$task_id" ]] &&
+              ! result_path "$task_id"; then
             echo "${C_RED}错误: 任务不存在或已取消: $task_id${C_RESET}" >&2
             trap - INT TERM HUP
             exit 1
@@ -1809,20 +1848,20 @@ wait_task() {
     if [[ "$INTERACTIVE" == "true" ]]; then
         # 交互模式：前台转发 stdin，用 read -t 超时轮询任务状态
         # 等待 FIFO 出现
-        while [[ ! -p "$fifo_path" ]] && [[ ! -f "$DONE_DIR/$task_id" ]]; do
+        while [[ ! -p "$fifo_path" ]] && ! result_path "$task_id"; do
             sleep 0.2
         done
         if [[ -p "$fifo_path" ]] && [[ -t 0 ]]; then
             # 前台：每秒超时检查任务是否完成，有输入则立刻转发
             while true; do
-                [[ -f "$DONE_DIR/$task_id" ]] && break
+                result_path "$task_id" && break
                 if read -t 1 -r line; then
                     printf '%s\n' "$line" > "$fifo_path" 2>/dev/null || break
                 fi
             done
         fi
     else
-        while [[ ! -f "$DONE_DIR/$task_id" ]]; do
+        while ! result_path "$task_id"; do
             sleep 0.2
         done
     fi
@@ -1833,9 +1872,9 @@ wait_task() {
     wait "$tail_pid" 2>/dev/null
     tail_pid=""
 
-    if [[ -f "$DONE_DIR/$task_id" ]]; then
+    if result_path "$task_id"; then
         local exit_code
-        exit_code=$(grep "^EXIT_CODE=" "$DONE_DIR/$task_id" | cut -d= -f2-)
+        exit_code=$(result_code "$task_id") || exit 1
         if [[ "$exit_code" == "0" ]]; then
             echo "=== ${C_GREEN}任务完成 (exit=0)${C_RESET} ==="
         elif [[ "$exit_code" == "143" ]]; then
@@ -1862,7 +1901,7 @@ cancel_task() {
     elif [[ -f "$RUNNING_DIR/$task_id" ]]; then
         echo "${C_YELLOW}任务正在执行中，使用 --kill 终止${C_RESET}" >&2
         exit 1
-    elif [[ -f "$DONE_DIR/$task_id" ]]; then
+    elif result_path "$task_id"; then
         echo "${C_DIM}任务已完成，无需取消${C_RESET}" >&2
     else
         echo "${C_RED}任务不存在: $task_id${C_RESET}" >&2
@@ -1917,11 +1956,11 @@ kill_task() {
         fi
     fi
 
-    if [[ ! -f "$pending" && ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]]; then
+    if [[ ! -f "$pending" && ! -f "$RUNNING_DIR/$task_id" ]] && ! result_path "$task_id"; then
         echo "${C_RED}任务不存在: $task_id${C_RESET}" >&2
         return 1
     fi
-    if [[ -f "$DONE_DIR/$task_id" ]]; then
+    if result_path "$task_id"; then
         echo "${C_DIM}任务已完成，无需终止${C_RESET}" >&2
         return 0
     fi
@@ -1936,7 +1975,7 @@ kill_task() {
     echo "${C_YELLOW}已发送终止请求: $task_id，等待确认...${C_RESET}"
     local w=0
     while [[ $w -lt 5 ]]; do
-        if [[ -f "$DONE_DIR/$task_id" ]]; then
+        if result_path "$task_id"; then
             echo "${C_GREEN}任务已终止${C_RESET}"
             return 0
         fi
@@ -1944,7 +1983,7 @@ kill_task() {
             if [[ -f "$pending" ]]; then
                 echo "${C_RED}终止请求未生效，任务仍在排队: $task_id${C_RESET}" >&2
                 return 1
-            elif [[ ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]]; then
+            elif [[ ! -f "$RUNNING_DIR/$task_id" ]] && ! result_path "$task_id"; then
                 echo "${C_GREEN}已取消 (pending): $task_id${C_RESET}"
                 return 0
             fi
@@ -1955,43 +1994,18 @@ kill_task() {
     echo "${C_DIM}任务可能仍在终止中，稍后用 --status 查看${C_RESET}"
 }
 
-# 清理过期任务（done + pending）
+# Only finalized records and their output are eligible. Pending tasks have
+# their own timeout/cancellation protocol and must never be aged out here.
 clean_tasks() {
-    local count=0
-    for dir in "$DONE_DIR" "$PENDING_DIR"; do
-        for f in "$dir"/task_*; do
-            [[ -f "$f" ]] || continue
-            local task_id
-            task_id=$(basename "$f")
-            # 跳过 .env 文件，随主文件一起清理
-            [[ "$task_id" == *.env ]] && continue
-            # 用 -mmin 精确按 N*24h 判定；-mtime +N 会因整日取整而实际保留约 N+1 天
-            # An associated task stays visible through parent release.
-            if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
-                local parent
-                read -r parent < "$STAGE_DIR/children/$task_id" || :
-                [[ "$dir" == "$DONE_DIR" && -f "$STAGE_DIR/history/$parent" ]] || continue
-            fi
-            if [[ $(find "$f" -mmin +"$((CLEAN_DAYS * 1440))" 2>/dev/null) ]]; then
-                if [[ "$dir" == "$PENDING_DIR" ]]; then
-                    remove_pending_task "$task_id" || continue
-                elif ! python3 -I "$SCRIPT_DIR/usage_monitor.py" archive --state-dir "$STATE_DIR" --record "$f"; then
-                    echo "保留未成功归档的任务: $task_id" >&2
-                    continue
-                fi
-                rm -f "$f" "${f}.env" "$LOGS_DIR/${task_id}.log" "$LOGS_DIR/${task_id}.sh" "$FIFO_DIR/${task_id}"
-                count=$((count + 1))
-            fi
-        done
-    done
-    if [[ -d "$STAGE_DIR/history" && -w "$STAGE_DIR/history" ]]; then
-        stage_cli clean "$CLEAN_DAYS" || return 1
-    fi
+    local flags=()
+    case "${USAGE_MONITOR_ENABLED:-true}" in
+        false|FALSE|no|NO|off|OFF|0) flags+=(--no-accounting) ;;
+    esac
+    stage_cli clean "$CLEAN_DAYS" "${flags[@]}" || return 1
     # Telemetry outlives the short-lived done/ records, but is bounded to 35 days.
     if [[ "$(id -u)" -eq 0 && -d "$STATE_DIR/usage/tasks" ]]; then
         find "$STATE_DIR/usage/tasks" -maxdepth 1 -type f -name 'task_*.json' -mmin +50400 -delete
     fi
-    echo "已清理 ${count} 个任务（${CLEAN_DAYS} 天前）"
 }
 
 # ====== 维护模式 ======
@@ -2550,11 +2564,7 @@ list_tasks() {
 
     # Done (最近 20 个)
     local done_files
-    if [[ -d "$STAGE_DIR/history" ]]; then
-        done_files=$(stage_cli recent)
-    else
-        done_files=$(ls -t "$DONE_DIR"/task_* 2>/dev/null | head -20)
-    fi
+    done_files=$(stage_cli recent) || return 1
     echo "${C_BOLD}=== Done (recent 20) ===${C_RESET}"
     if [[ -n "$done_files" ]]; then
         while IFS= read -r f; do
@@ -2678,9 +2688,10 @@ case "${1:-}" in
                 --days)
                     [[ $# -ge 2 ]] || { echo "缺少 --days 参数" >&2; exit 1; }
                     CLEAN_DAYS="$2"; shift 2 ;;
-                *) shift ;;
+                *) echo "未知清理选项: $1" >&2; exit 1 ;;
             esac
         done
+        [[ $# -eq 0 ]] || { echo "无效的清理参数: $1" >&2; exit 1; }
         [[ "$CLEAN_DAYS" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "--days 需要非负整数" >&2; exit 1; }
         clean_tasks
         ;;

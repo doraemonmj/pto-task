@@ -1,0 +1,333 @@
+"""The real CLI against a private queue. No scheduler or device is needed."""
+
+from datetime import datetime
+import fcntl
+import json
+import os
+import pwd
+import select
+import subprocess
+import time
+
+from test_ci_lifecycle import QueueFixture, REPO
+
+
+class TaskHistory(QueueFixture):
+    def setUp(self):
+        super().setUp()
+        self.task = "task_20241123_234000_100"
+        self.child = "task_20241124_001500_101"
+        self.archive = self.state / "archive/20241123"
+        self.now = time.time()
+
+    def cli(self, *args, result=0, limit=False):
+        cmd = ["bash", str(REPO / "task-submit.sh"), *args]
+        if limit:
+            cmd = ["bash", "-c", 'ulimit -Ss 1024 && exec "$@"', "_", *cmd]
+        proc = subprocess.run(
+            cmd, env=self.env, capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(result, proc.returncode, proc.stderr)
+        return proc.stdout
+
+    def create(self, path, value, days):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+        t = self.now - days * 86400
+        os.utime(path, (t, t))
+        return path
+
+    def job(self, task, days, code=0):
+        end = self.now - days * 86400
+
+        def stamp(t):
+            return datetime.fromtimestamp(t).astimezone().isoformat()
+
+        user = pwd.getpwuid(os.getuid()).pw_name
+        record = self.create(
+            self.state / "done" / task,
+            f"SUBMIT_USER={user}\nSTART_TIME={stamp(end - 60)}\nFINISH_TIME={stamp(end)}\n"
+            f"EXIT_CODE={code}\nDEVICE=0\nCOMMAND=true\n",
+            days,
+        )
+        log = self.create(self.logs / (task + ".log"), "output " + task + "\n", days)
+        return record, log
+
+    def test_archive_lookup_retention_and_stats(self):
+        record, log = self.job(self.task, 3, 17)
+        before = self.cli("--stats")
+        self.assertIn(pwd.getpwuid(os.getuid()).pw_name, before)
+        self.assertIn("已归档 1", self.cli("--clean"))
+        self.assertFalse(log.exists() or record.exists())
+        self.assertIn("已归档 0", self.cli("--clean"))
+        self.assertNotIn(self.task, self.cli("--list"))
+        self.assertEqual(before, self.cli("--stats"))
+        self.assertIn("exit=17", self.cli("--status", self.task))
+        self.assertIn("output", self.cli("--log", self.task))
+        self.assertIn("output", self.cli("--wait", self.task, result=17))
+        self.assertTrue((self.archive / record.name).exists())
+        self.assertTrue((self.archive / log.name).exists())
+        self.cli("--clean", "--days", "2")
+        self.assertFalse(self.archive.exists())
+        self.assertIn("not_found", self.cli("--status", self.task))
+
+    def test_hot_and_expired_and_busy(self):
+        current, log = self.job(self.task, 0)
+        old, output = self.job(self.child, 8)
+        protected = []
+        for i, folder in enumerate(("pending", "running", "staging/active")):
+            task = "task_20241123_000000_" + str(i)
+            record = json.dumps(
+                dict(id=task, phase="WAIT_MEMORY", child="", start=1, reserved=10)
+            )
+            protected.append(self.create(self.state / folder / task, record, 20))
+            protected.append(self.create(self.logs / (task + ".log"), "active", 20))
+        orphan = self.create(self.logs / "task_20241101_000000_99.log", "old", 9)
+        system_log = self.create(self.logs / "taskqueue.log", "daemon", 9)
+        self.cli("--clean")
+        self.assertTrue(all(p.exists() for p in [current, log, system_log, *protected]))
+        self.assertFalse(any(p.exists() for p in (old, output, orphan)))
+
+    def test_config_and_invalid_arguments(self):
+        self.config.write_text(self.config.read_text() + "TASK_RETENTION_DAYS=12\n")
+        self.job(self.task, 9)
+        for arg in ("-1", "no", "1d"):
+            self.cli("--clean", "--days", arg, result=1)
+        self.cli("--clean")
+        self.assertTrue((self.archive / self.task).exists())
+        self.cli("--days", "7", "--clean")
+        self.assertFalse(self.archive.exists())
+
+    def test_staged_across_dates(self):
+        stage = self.state / "staging"
+        child, log = self.job(self.child, 9, 7)
+        link = self.create(stage / "children" / self.child, self.task, 9)
+        parent = self.create(self.logs / (self.task + ".log"), "prepare output\n", 9)
+        active = self.create(
+            stage / "active" / self.task,
+            json.dumps(
+                dict(
+                    id=self.task,
+                    child=self.child,
+                    phase="RELEASING",
+                    start=1,
+                    reserved=10,
+                )
+            ),
+            9,
+        )
+        self.cli("--clean")
+        self.assertTrue(all(p.exists() for p in (child, log, link, parent)))
+        active.unlink()
+        self.create(
+            stage / "history" / self.task,
+            json.dumps(
+                dict(
+                    phase="DONE",
+                    id=self.task,
+                    child=self.child,
+                    user="test",
+                    prepare="prepare",
+                    command="use",
+                    code=3,
+                    child_exit=7,
+                )
+            ),
+            2,
+        )
+        self.cli("--clean")
+        self.assertFalse(child.exists() or link.exists())
+        self.assertIn(self.child, self.cli("--status", self.task))
+        self.assertIn(self.task, self.cli("--status", self.child))
+        self.assertIn("prepare output", self.cli("--log", self.task))
+        self.assertIn("output " + self.child, self.cli("--wait", self.child, result=7))
+        self.cli("--wait", self.task, result=3)
+        self.cli("--clean", "--days", "1")
+        self.assertFalse(any((self.state / "archive").iterdir()))
+
+    def test_no_clobber_and_retry(self):
+        p, log = self.job(self.task, 2)
+        marker = self.create(self.archive / log.name, "conflict", 2)
+        self.cli("--clean", result=1)
+        self.assertEqual(marker.read_text(), "conflict")
+        self.assertTrue(p.exists() and log.exists())
+        marker.unlink()
+        log.rename(marker)
+        self.cli("--clean")
+        self.assertIn("output", self.cli("--log", self.task))
+        self.assertFalse(p.exists())
+
+    def test_lock_and_symlinks(self):
+        p, log = self.job(self.task, 9)
+        fd = os.open(self.state, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.cli("--clean", result=1)
+            self.assertTrue(p.exists() and log.exists())
+        finally:
+            os.close(fd)
+        log.unlink()
+        log.symlink_to(self.config)
+        self.cli("--clean", result=1)
+        self.assertTrue(p.exists() and log.is_symlink() and self.config.exists())
+
+    def test_disabled_or_broken_accounting(self):
+        record, log = self.job(self.task, 10)
+        db = self.state / "usage-monitor/usage.sqlite3"
+        db.parent.mkdir(mode=0o700)
+        db.touch()
+        self.create(record, "invalid", 10)
+        self.cli("--clean", result=1)
+        self.assertTrue(record.exists() and log.exists())
+        self.config.write_text(
+            self.config.read_text() + "USAGE_MONITOR_ENABLED=false\n"
+        )
+        self.cli("--clean")
+        self.assertFalse(record.exists() or log.exists())
+
+    def test_empty_day_and_residues(self):
+        record, log = self.job(self.task, 8)
+        leftovers = [
+            self.create(record.with_suffix(".env"), "env", 8),
+            self.create(log.with_suffix(".sh"), "stale script", 8),
+            self.state / "fifo" / self.task,
+        ]
+        os.mkfifo(leftovers[-1])
+        self.archive.mkdir(parents=True)
+        self.cli("--clean")
+        self.assertFalse(
+            any(p.exists() for p in leftovers + [self.archive, record, log])
+        )
+
+    def test_inconsistent_parent_does_not_delete_unrelated_job(self):
+        result, log = self.job(self.child, 0)
+        parent = self.create(
+            self.state / "staging/history" / self.task,
+            json.dumps(dict(id=self.task, phase="DONE", child=self.child)),
+            9,
+        )
+        self.cli("--clean", result=1)
+        self.assertTrue(all(p.exists() for p in (result, log, parent)))
+
+    def test_same_id_date_different_expiry(self):
+        first = self.task
+        second = self.task + "1"
+        self.job(first, 6)
+        self.job(second, 2)
+        self.cli("--clean")
+        self.cli("--clean", "--days", "4")
+        self.assertEqual(
+            {p.name for p in self.archive.iterdir()}, {second, second + ".log"}
+        )
+        self.assertIn("not_found", self.cli("--status", first))
+        self.assertIn("exit=0", self.cli("--status", second))
+
+    def test_missing_child_link_during_release(self):
+        old, log = self.job(self.child, 9)
+        active = self.state / "staging/active" / self.task
+        self.create(
+            active,
+            json.dumps(
+                dict(
+                    id=self.task,
+                    phase="RELEASING",
+                    child=self.child,
+                    start=1,
+                    reserved=10,
+                )
+            ),
+            9,
+        )
+        self.cli("--clean")
+        self.assertTrue(old.exists() and log.exists())
+        active.write_text("broken")
+        self.cli("--clean", result=1)
+        self.assertTrue(old.exists() and log.exists())
+
+    def test_unknown_and_misplaced_files(self):
+        old, log = self.job(self.child, 10)
+        keep = [
+            self.create(self.state / "done/task_readme", "notes", 10),
+            self.create(self.logs / "task_readme.log", "notes", 10),
+            self.create(self.archive / self.child, "EXIT_CODE=1", 10),
+        ]
+        self.cli("--clean", result=1)
+        self.assertTrue(all(p.exists() for p in keep))
+        self.assertFalse(old.exists() or log.exists())
+
+    def test_wait_during_archive(self):
+        _, log = self.job(self.task, 2, 17)
+        content = b"X" * 4194304
+        log.write_bytes(content)
+        proc = subprocess.Popen(
+            ["bash", str(REPO / "task-submit.sh"), "--wait", self.task],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=self.env,
+        )
+        try:
+            self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
+            self.assertIsNone(proc.poll())
+            self.cli("--clean")
+            output, error = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 17, error)
+            self.assertTrue(output.startswith(content))
+            self.assertIn(b"exit=17", output)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+    def test_existing_cleanup_schedule(self):
+        setup = (REPO / "setup.sh").read_text()
+        check = setup.split("# A site-managed cron", 1)[1].split("if grep -qsE ", 1)[1]
+        pattern = check.split("'")[1]
+        for args in ("--clean", "--days 30 --clean", "--clean --days 30"):
+            for client in ("task-submit", "pto-task"):
+                line = f"17 3 * * * root /usr/local/bin/{client} {args}"
+                for prefix, expected in (("", 0), ("# ", 1)):
+                    result = subprocess.run(
+                        ["grep", "-qE", pattern], input=prefix + line, text=True
+                    )
+                    self.assertEqual(result.returncode, expected, line)
+
+    def test_stats_while_done_is_moved(self):
+        self.job(self.task, 2)
+        expected = self.cli("--stats")
+        # Pause awk between filename enumeration and the first open.
+        wrapper = self.root / "bin/awk"
+        wrapper.write_text(
+            '#!/bin/bash\nif [[ "$*" == *"NPU 使用统计"* ]]; then\n'
+            '    touch "$CI_TEST_ROOT/enumerated"\n'
+            '    while [[ ! -e "$CI_TEST_ROOT/continue" ]]; do sleep .02; done\n'
+            'fi\nexec /usr/bin/awk "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        proc = self.spawn(["bash", str(REPO / "task-submit.sh"), "--stats"])
+        try:
+            self.wait_for(lambda: (self.root / "enumerated").exists())
+            self.cli("--clean")
+        finally:
+            (self.root / "continue").touch()
+        self.assertEqual(proc.wait(timeout=10), 0)
+        output = self.handles[-1]
+        output.seek(0)
+        self.assertEqual(output.read(), expected)
+
+    def test_many_results(self):
+        for i in range(4500):
+            self.create(
+                self.state / "done" / f"task_20241123_234000_{i}",
+                "EXIT_CODE=0\n",
+                (i + 1) / 86400,
+            )
+        self.assertIn("NPU 使用统计", self.cli("--stats", limit=True))
+        rows = (
+            self.cli("--list", limit=True)
+            .split("=== Done (recent 20) ===")[1]
+            .splitlines()
+        )
+        self.assertEqual(
+            [r.split()[0] for r in rows if r.strip()],
+            [f"task_20241123_234000_{i}" for i in range(20)],
+        )

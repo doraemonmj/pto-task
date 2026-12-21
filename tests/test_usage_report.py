@@ -50,6 +50,21 @@ class UsageReportTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT collected FROM collections').fetchall(), [(now,)])
             self.assertEqual(db.execute('PRAGMA auto_vacuum').fetchone()[0], 1)
 
+    def test_archived_result_excludes_adjacent_log_and_pointer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            day = root / 'archive/20261101'
+            day.mkdir(parents=True)
+            task = 'task_20261101_010000_5'
+            for suffix in ('', '.log', '.parent', '.child'):
+                (day / (task + suffix)).write_text('SUBMIT_USER=alice\nDEVICE=0\n'
+                    'START_TIME=2026-11-01T01:00:00+00:00\nFINISH_TIME=2026-11-01T02:00:00+00:00\n')
+            db = usage.database(root / 'usage.sqlite3')
+            self.addCleanup(db.close)
+            now = usage.ts('2026-11-02T01:00:00+00:00')
+            self.assertEqual(usage.collect(db, root, '', now=now), (1, 0))
+            self.assertEqual(db.execute('SELECT task_id FROM tasks').fetchall(), [(task,)])
+
     def test_dst_day_uses_local_calendar_boundaries(self):
         with tempfile.TemporaryDirectory() as temp:
             db = usage.database(Path(temp) / 'usage.sqlite3')

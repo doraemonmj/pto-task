@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -75,8 +76,10 @@ def collect(db, state_dir, last_output=None, retention_days=30, now=None):
     now = datetime.now().timestamp() if now is None else now
     cutoff = now - retention_days * 86400
     tasks = sessions = 0
-    for path in (state_dir / 'done').glob('task_*'):
-        if not path.is_file() or path.suffix == '.env':
+    current = (state_dir / 'done').glob('task_*')
+    archived = (state_dir / 'archive').glob('????????/task_*')
+    for path in chain(current, archived):
+        if path.suffix or path.is_symlink() or not path.is_file():
             continue
         fields = {}
         try:
