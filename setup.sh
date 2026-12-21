@@ -466,7 +466,10 @@ if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
 fi
 
 install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
-install_app_file "$SCRIPT_DIR/submit_limits.py" "$APP_DIR/submit_limits.py" 644
+# Install dependencies before replacing the isolated Python entry points.
+for module in task_staging staging_store staging_worker staging_scheduler staging submit_limits; do
+    install_app_file "$SCRIPT_DIR/$module.py" "$APP_DIR/$module.py" 644
+done
 install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
 install_app_file "$SCRIPT_DIR/pypto-setup.sh" "$APP_DIR/pypto-setup" 755
 # Install the shared core after the library it sources, then policies, and
@@ -594,7 +597,7 @@ if [[ "$INIT_CONFIG" == true && ! -e "$CONFIG_FILE" ]]; then
         printf '# Local taskqueue configuration. Preserved by setup.sh updates.\n'
         printf 'STATE_DIR=%q # 队列持久状态目录\n' "$initial_state_dir"
         printf 'LOGS_DIR=%q # 任务与 daemon 日志目录\n' "$initial_logs_dir"
-        sed -n '/^MAX_CONCURRENT=/,$p' "$SCRIPT_DIR/config/default.conf"
+        sed -n '/^MEMORY_BUDGET=/,$p' "$SCRIPT_DIR/config/default.conf"
     } > "$CONFIG_FILE"
     # Clients source this non-secret queue configuration before submitting a
     # task, so every local user needs read access.  Credentials must never be

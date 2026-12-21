@@ -559,6 +559,13 @@ scheduler_claim_pending() (
     # A kill request can arrive after process_kills and before this claim.
     # Only the cancellation handler can claim work with a pending kill request.
     if [[ "${4:-}" != cancel && -n "${KILL_DIR:-}" && -f "$KILL_DIR/$task_id" ]]; then return 1; fi
+    # Serialize staged --cancel and reconnect timeouts with the actual
+    # pending -> running rename. The earlier manifest check can take time.
+    if [[ "${4:-}" != cancel && -n "${STAGE_DIR:-}" && -f "$STAGE_DIR/children/$task_id" ]]; then
+        local parent
+        IFS= read -r parent < "$STAGE_DIR/children/$task_id" || :
+        [[ -n "$parent" && ! -f "$KILL_DIR/cancel_$parent" ]] || return 1
+    fi
     mv -- "$task_file" "$RUNNING_DIR/$task_id" 2>/dev/null || return 1
     if [[ -f "${task_file}.env" ]] && ! mv -- "${task_file}.env" "$RUNNING_DIR/${task_id}.env"; then
         parse_task_file "$RUNNING_DIR/$task_id"

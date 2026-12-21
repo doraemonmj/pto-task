@@ -24,7 +24,7 @@ def process_identity(pid):
     return Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
 
 
-class CiLifecycleTests(unittest.TestCase):
+class QueueFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -138,6 +138,8 @@ class CiLifecycleTests(unittest.TestCase):
             self.assertFalse((self.state / directory / (task + '.env')).exists())
         self.assertFalse((self.root / 'unexpected-start').exists())
 
+
+class CiLifecycleTests(QueueFixture):
     def test_killed_pending_client_in_maintenance(self):
         client, task = self.submit('touch unexpected-start')
         metadata = fields(self.state / 'pending' / task)

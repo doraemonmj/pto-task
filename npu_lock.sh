@@ -241,6 +241,15 @@ if [[ ${#need_lock[@]} -eq 0 ]]; then
 fi
 
 # 按升序依次加锁
+# Use the same boot clock as the preparation and admission records. These
+# messages are emitted by the outer lock only and survive in the device log.
+stage_lock_event() {
+    [[ "${TASK_STAGE_ROLE:-}" == device && ${#already_locked[@]} -eq 0 ]] || return 0
+    local now
+    IFS=' ' read -r now _ < /proc/uptime
+    printf '[taskqueue] boot_seconds=%s device=%s lock=%s\n' "$now" "$1" "$2" >&2
+}
+
 lock_fds=()
 for dev in "${need_lock[@]}"; do
     lock_file="${LOCK_DIR}/npu_device_${dev}.lock"
@@ -319,6 +328,7 @@ for dev in "${need_lock[@]}"; do
         fi
     fi
 
+    stage_lock_event "$dev" acquired
     # Replace stale metadata only after flock succeeds. /proc/self/fd keeps the
     # write tied to the inode we locked instead of resolving the path again.
     printf 'pid=%s user=%s time=%s\n' "$$" "$(whoami)" "$(date -Iseconds)" \
@@ -334,13 +344,24 @@ export NPU_LOCKED_DEVICE=$(IFS=','; echo "${all_locked[*]}")
 # workload 不能继承锁 fd。否则它派生出的后台进程可能在 npu-lock 退出后继续持锁，
 # 表现为设备已空闲但永远无法重新分配。父 npu-lock 仍持有 fd，锁语义不变。
 spawn_without_lock_fds() {
+    # Explicit stdin redirection keeps Bash from replacing an interactive
+    # task's FIFO with /dev/null when it starts this background process.
     (
         local fd
         for fd in "${lock_fds[@]}"; do
             exec {fd}>&-
         done
         exec "$@"
-    ) &
+    ) <&0 &
+}
+
+release_device_locks() {
+    local i fd
+    for i in "${!lock_fds[@]}"; do
+        fd=${lock_fds[i]}
+        exec {fd}>&-
+        stage_lock_event "${need_lock[i]}" released
+    done
 }
 
 # 信号处理：转发给子进程并清理
@@ -350,9 +371,7 @@ cleanup() {
         kill -TERM "$child_pid" 2>/dev/null
         wait "$child_pid" 2>/dev/null
     fi
-    for fd in "${lock_fds[@]}"; do
-        exec {fd}>&-
-    done
+    release_device_locks
     echo "${C_DIM}[npu-lock] 已释放设备 ${need_lock[*]} 的锁${C_RESET}" >&2
     exit 130
 }
@@ -386,8 +405,6 @@ else
 fi
 
 trap - SIGINT SIGTERM
-for fd in "${lock_fds[@]}"; do
-    exec {fd}>&-
-done
+release_device_locks
 echo "${C_DIM}[npu-lock] 已释放设备 ${need_lock[*]} 的锁${C_RESET}" >&2
 exit $exit_code

@@ -10,9 +10,13 @@ import stat
 import sys
 import time
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from staging_store import ID as TASK_ID, StageStore
+
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
-TASK_ID = re.compile(r"task_[0-9]{8}_[0-9]{6}_[0-9]+")
 USER_TABLE = re.compile(r'\[users\.(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_.-]+\$?)")\]')
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
@@ -81,9 +85,10 @@ class LimitExceeded(Exception):
 
 def count_pending(pending, uid):
     count = 0
+    store = StageStore(pending.parent)
     with os.scandir(pending) as files:
         for entry in files:
-            if not TASK_ID.fullmatch(entry.name):
+            if not store.counts_pending(entry.name):
                 continue
             try:
                 info = entry.stat(follow_symlinks=False)
@@ -117,12 +122,13 @@ def reserve_submission(directory, rate, now):
     return marker
 
 
-def publish(state, task_id):
+def publish(state, task_id, queue_id=None):
     pending = state / "pending"
-    env = pending / (task_id + ".env")
+    queue_id = queue_id or task_id
+    env = pending / (queue_id + ".env")
     (pending / f".{task_id}.env.tmp").rename(env)
     try:
-        (pending / f".{task_id}.task.tmp").rename(pending / task_id)
+        (pending / f".{task_id}.task.tmp").rename(pending / queue_id)
     except OSError:
         env.unlink()
         raise
@@ -144,12 +150,12 @@ def user_lock(state, uid):
         os.close(fd)
 
 
-def admit(state, task_id, base, users):
+def admit(state, task_id, base, users, queue_id=None):
     uid = os.getuid()
     limits = users.get(pwd.getpwuid(uid).pw_name, base) if users else base
     rate, cap = limits.max_submits_per_minute, limits.max_pending
     if not limits.enabled or not (rate or cap):
-        return publish(state, task_id)
+        return publish(state, task_id, queue_id)
 
     # The next client must see both the reservation and the published task.
     with user_lock(state, uid) as directory:
@@ -157,7 +163,7 @@ def admit(state, task_id, base, users):
             raise LimitExceeded(f"排队数量已达上限（{cap} 个），请等待任务开始运行或取消排队任务")
         marker = reserve_submission(directory, rate, time.monotonic_ns()) if rate else None
         try:
-            publish(state, task_id)
+            publish(state, task_id, queue_id)
         except OSError:
             if marker:
                 marker.unlink()
@@ -170,7 +176,11 @@ if __name__ == "__main__":
         if sys.argv[1] == "show":
             show_policy(*policy)
         elif sys.argv[1] == "submit" and TASK_ID.fullmatch(sys.argv[4]):
-            admit(Path(sys.argv[3]), sys.argv[4], *policy)
+            task = sys.argv[4]
+            queue_id = sys.argv[5] if len(sys.argv) > 5 else task
+            if queue_id not in (task, "stage_" + task):
+                sys.exit(2)
+            admit(Path(sys.argv[3]), task, *policy, queue_id=queue_id)
         else:
             sys.exit(2)
     except LimitExceeded as exc:

@@ -44,7 +44,7 @@ unset PTOAS_BASE
 PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
-unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER
+unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET
 if [ -f "$CONF_FILE" ]; then
     source "$CONF_FILE"
 fi
@@ -77,6 +77,29 @@ FIFO_DIR="$STATE_DIR/fifo"
 MAINT_FILE="$STATE_DIR/maintenance"
 UPDATE_LOCK="$STATE_DIR/locks/update-reservation.lock"
 TIMEOUT=600
+WAIT_OVERRIDE=0
+STAGE_PREPARE=""
+STAGE_MEMORY=""
+MEMORY_TIMEOUT=600
+PREPARE_TIMEOUT=300
+STAGE_REQUEST=false
+NO_DEVICE_REQUEST=false
+STAGE_DIR="$STATE_DIR/staging"
+
+stage_cli() {
+    local python
+    python=$(command -p -v python3) || return 1
+    if [[ "$1" == wait ]]; then
+        exec "$python" -I -B "$SCRIPT_DIR/staging.py" "$STATE_DIR" "$LOGS_DIR" "$@"
+    fi
+    "$python" -I -B "$SCRIPT_DIR/staging.py" "$STATE_DIR" "$LOGS_DIR" "$@"
+}
+
+is_staged() {
+    local id=$1
+    [[ -f "$PENDING_DIR/stage_$id" || -f "$STAGE_DIR/active/$id" ||
+       -f "$STAGE_DIR/history/$id" || -f "$STAGE_DIR/children/$id" ]]
+}
 LOCK_DEVICE=""
 DEVICE_NUM=""
 RUN_MODE=false
@@ -236,6 +259,10 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
 选项:
   --no-device     不分配 NPU 卡（默认行为，写出来更明确）。与 --device-num 同用会报错；
                   也别和 --device 混写（后写的生效）
+  --prepare CMD   先在主机准备数据，通知就绪后再排设备；需要 --memory 和设备请求
+  --memory SIZE   本次主机内存峰值预约，例如 80GiB；需服务器配置 MEMORY_BUDGET
+  --memory-timeout N  等配额上限，默认 600 秒；0 不限
+  --prepare-timeout N 主机准备上限，默认 300 秒；0 不限。进入等卡后停止计时
   --timeout N     设置排队等待超时(秒)，任务运行后不再计时；0=一直等
   --device auto   自动分配空闲 NPU 卡（需要 NPU 时必须指定）
   --device-num N  自动分配 N 张空闲 NPU 卡（需配合 --device auto，或单独使用）
@@ -307,7 +334,24 @@ fi
 # 解析前置选项
 while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
     case "$1" in
-        --timeout)   TIMEOUT="$2"; shift 2 ;;
+        --prepare|--memory|--memory-timeout|--prepare-timeout)
+            [[ -n "${2:-}" && "$2" != --* ]] || { echo "缺少 $1 参数" >&2; exit 1; }
+            STAGE_REQUEST=true
+            case "$1" in
+                --prepare) STAGE_PREPARE=$2 ;;
+                --memory) STAGE_MEMORY=$2 ;;
+                --memory-timeout) MEMORY_TIMEOUT=$2 ;;
+                --prepare-timeout) PREPARE_TIMEOUT=$2 ;;
+            esac
+            shift 2 ;;
+        --timeout|--max-time)
+            [[ -n "${2:-}" && "$2" != --* ]] || { echo "缺少 $1 参数" >&2; exit 1; }
+            if [[ "$1" == --timeout ]]; then
+                TIMEOUT="$2"; WAIT_OVERRIDE=$2
+            else
+                MAX_TIME="$2"
+            fi
+            shift 2 ;;
         --device)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "${C_RED}错误: --device 需要参数（auto / 卡号 / 卡号列表）${C_RESET}" >&2
@@ -316,22 +360,26 @@ while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
                 exit 1
             fi
             LOCK_DEVICE="$2"; shift 2 ;;
-        --device-num) DEVICE_NUM="$2"; shift 2 ;;
-        --no-device) LOCK_DEVICE=none; shift ;;
+        --device-num|--env|--env-file|--days)
+            [[ -n "${2:-}" && "$2" != --* ]] || { echo "缺少 $1 参数" >&2; exit 1; }
+            case "$1" in
+                --device-num) DEVICE_NUM="$2" ;;
+                --env) EXTRA_ENVS+=("$2") ;;
+                --env-file) ENV_FILES+=("$2") ;;
+                --days) CLEAN_DAYS="$2" ;;
+            esac
+            shift 2 ;;
+        --no-device) NO_DEVICE_REQUEST=true; LOCK_DEVICE=none; shift ;;
         --ignore-whitelist) IGNORE_WHITELIST=1; shift ;;
         --ignore-group-affinity) IGNORE_GROUP_AFFINITY=1; shift ;;
         --run)       RUN_MODE=true; shift ;;
         --interactive|-i) INTERACTIVE=true; shift ;;
-        --days)    CLEAN_DAYS="$2"; shift 2 ;;
-        --env)     EXTRA_ENVS+=("$2"); shift 2 ;;
-        --env-file) ENV_FILES+=("$2"); shift 2 ;;
         --ptoas)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "${C_RED}错误: --ptoas 需要版本号（例如 0.54）${C_RESET}" >&2
                 exit 1
             fi
             PTOAS_VERSION="$2"; shift 2 ;;
-        --max-time) MAX_TIME="$2"; shift 2 ;;
         # 子命令：不在此处消费，留给下面的主 case 分派
         --version|--skill|--device-usage|--usage-ranking|--wait|--status|--log|--cancel|--kill|--list|--clean|--maintenance|--devices|--find|--stats|--usage|--priority|--help|-h)
             break ;;
@@ -1266,6 +1314,19 @@ validate_device_group_affinity() {
 }
 
 normalize_device_request
+if [[ "$STAGE_REQUEST" == true ]]; then
+    if [[ "$NO_DEVICE_REQUEST" == true || -z "$STAGE_PREPARE" || -z "$STAGE_MEMORY" || -z "$LOCK_DEVICE" ||
+          "$LOCK_DEVICE" == none || -z "${1:-}" || "$1" == --* || $# != 1 ||
+          "$STAGE_PREPARE$1$PWD" == *$'\n'* ]]; then
+        echo "两阶段提交需要 --prepare、--memory、设备请求和一条单行设备命令" >&2
+        exit 1
+    fi
+    for seconds in "$MEMORY_TIMEOUT" "$PREPARE_TIMEOUT" "$TIMEOUT" "$MAX_TIME"; do
+        [[ "$seconds" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "超时必须为非负整数秒" >&2; exit 1; }
+    done
+    [[ "${MEMORY_BUDGET:-0}" != 0 ]] || { echo "此主机未启用 MEMORY_BUDGET" >&2; exit 1; }
+    stage_cli size "$STAGE_MEMORY" --budget "$MEMORY_BUDGET" || exit 1
+fi
 DEVICE_REQUEST_RAW="$(build_device_request)"
 if is_auto_device_request; then
     DEVICE_REQUEST_ORIGIN="auto"
@@ -1388,7 +1449,7 @@ run_submit_limits() {
     local action=$1 python
     shift
     python=$(command -p -v python3) || python=python3
-    "$python" -I "$SCRIPT_DIR/submit_limits.py" "$action" "$SUBMIT_LIMITS_FILE" "$@"
+    "$python" -I -B "$SCRIPT_DIR/submit_limits.py" "$action" "$SUBMIT_LIMITS_FILE" "$@"
 }
 
 # Capture the waiting client, not submit_task's command-substitution subshell.
@@ -1433,7 +1494,7 @@ submit_task() {
     check_maintenance >&2
 
     # 危险命令在提交侧拦截
-    if ! check_command "$cmd"; then
+    if ! check_command "$cmd" || ! check_command "$STAGE_PREPARE"; then
         echo "${C_RED}错误: 命令被拒绝（包含危险操作）${C_RESET}" >&2
         exit 1
     fi
@@ -1456,7 +1517,9 @@ submit_task() {
     fi
 
     local task_id="task_$(date +%Y%m%d_%H%M%S)_${$}${RANDOM}"
-    local task_file="$PENDING_DIR/$task_id"
+    local queue_id="$task_id"
+    [[ "$STAGE_REQUEST" == true ]] && queue_id="stage_$task_id"
+    local task_file="$PENDING_DIR/$queue_id"
     local task_file_tmp="$PENDING_DIR/.${task_id}.task.tmp"
     local env_snapshot="$PENDING_DIR/.${task_id}.env.tmp"
 
@@ -1486,6 +1549,13 @@ EOF
     if [[ $? -ne 0 ]]; then
         echo "${C_RED}错误: 无法写入任务文件${C_RESET}" >&2
         exit 1
+    fi
+    if [[ "$STAGE_REQUEST" == true ]]; then
+        local submitted boot
+        read -r submitted _ < /proc/uptime
+        read -r boot < /proc/sys/kernel/random/boot_id
+        printf 'PREPARE=%s\nMEMORY=%s\nMEMORY_TIMEOUT=%s\nPREPARE_TIMEOUT=%s\nQUEUE_TIMEOUT=%s\nSTAGE_SUBMITTED=%s\nSTAGE_BOOT=%s\n' \
+            "$STAGE_PREPARE" "$STAGE_MEMORY" "$MEMORY_TIMEOUT" "$PREPARE_TIMEOUT" "$TIMEOUT" "$submitted" "$boot" >> "$task_file_tmp" || exit 1
     fi
     if [[ -n "$CI_CLIENT_PID" ]]; then
         printf 'CI_CLIENT_BOUND=1\nCI_CLIENT_PID=%s\nCI_CLIENT_START_TICKS=%s\nCI_CLIENT_BOOT_ID=%s\n' \
@@ -1563,13 +1633,13 @@ EOF
     # 先发布私有环境快照，最后原子发布 task_* 文件；daemon 只会看到完整任务，
     # 不会在环境快照尚未写完时提前接管。
     if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
-        run_submit_limits submit "$STATE_DIR" "$task_id" || {
+        run_submit_limits submit "$STATE_DIR" "$task_id" "$queue_id" || {
             local rc=$?
             rm -f -- "$env_snapshot" "$task_file_tmp"
             return "$rc"
         }
-    elif ! mv "$env_snapshot" "$PENDING_DIR/${task_id}.env" || ! mv "$task_file_tmp" "$task_file"; then
-        rm -f "$env_snapshot" "$task_file_tmp" "$PENDING_DIR/${task_id}.env"
+    elif ! mv "$env_snapshot" "$PENDING_DIR/${queue_id}.env" || ! mv "$task_file_tmp" "$task_file"; then
+        rm -f "$env_snapshot" "$task_file_tmp" "$PENDING_DIR/${queue_id}.env"
         echo "${C_RED}错误: 无法发布任务文件${C_RESET}" >&2
         exit 1
     fi
@@ -1814,6 +1884,9 @@ find_tasks() {
         exit 1
     fi
     local d f cmd tid
+    if [[ -d "$STAGE_DIR" ]] || compgen -G "$PENDING_DIR/stage_task_*" >/dev/null; then
+        stage_cli find -- "$pattern"
+    fi
     for d in "$PENDING_DIR" "$RUNNING_DIR"; do
         for f in "$d"/task_*; do
             [[ -f "$f" ]] || continue
@@ -1821,6 +1894,7 @@ find_tasks() {
             cmd=$(grep -m1 "^COMMAND=" "$f" 2>/dev/null | cut -d= -f2-)
             [[ "$cmd" == *"$pattern"* ]] || continue
             tid=$(basename "$f")
+            [[ -f "$STAGE_DIR/children/$tid" ]] && continue
             echo "$tid"
         done
     done
@@ -1892,6 +1966,12 @@ clean_tasks() {
             # 跳过 .env 文件，随主文件一起清理
             [[ "$task_id" == *.env ]] && continue
             # 用 -mmin 精确按 N*24h 判定；-mtime +N 会因整日取整而实际保留约 N+1 天
+            # An associated task stays visible through parent release.
+            if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+                local parent
+                read -r parent < "$STAGE_DIR/children/$task_id" || :
+                [[ "$dir" == "$DONE_DIR" && -f "$STAGE_DIR/history/$parent" ]] || continue
+            fi
             if [[ $(find "$f" -mmin +"$((CLEAN_DAYS * 1440))" 2>/dev/null) ]]; then
                 if [[ "$dir" == "$PENDING_DIR" ]]; then
                     remove_pending_task "$task_id" || continue
@@ -1904,6 +1984,9 @@ clean_tasks() {
             fi
         done
     done
+    if [[ -d "$STAGE_DIR/history" && -w "$STAGE_DIR/history" ]]; then
+        stage_cli clean "$CLEAN_DAYS" || return 1
+    fi
     # Telemetry outlives the short-lived done/ records, but is bounded to 35 days.
     if [[ "$(id -u)" -eq 0 && -d "$STATE_DIR/usage/tasks" ]]; then
         find "$STATE_DIR/usage/tasks" -maxdepth 1 -type f -name 'task_*.json' -mmin +50400 -delete
@@ -2374,6 +2457,21 @@ list_tasks() {
     fi
 
     show_priority_banner
+    local -A child_phases=()
+    if [[ -d "$STAGE_DIR" ]] || compgen -G "$PENDING_DIR/stage_task_*" >/dev/null; then
+        local row
+        while IFS= read -r row; do
+            if [[ "$row" =~ ^@(task_[0-9]{8}_[0-9]{6}_[0-9]+)[[:space:]](STARTING|RUNNING)$ ]]; then
+                child_phases["${BASH_REMATCH[1]}"]=${BASH_REMATCH[2]}
+                continue
+            fi
+            if [[ "$has_any" == false ]]; then
+                echo "=== Memory ==="
+                has_any=true
+            fi
+            printf '%s\n' "$row"
+        done < <(stage_cli list)
+    fi
 
     # Pending
     local pending_files=() priority_count=0 index f priority_tag
@@ -2404,6 +2502,9 @@ list_tasks() {
             dev=$(grep "^DEVICE=" "$f" | cut -d= -f2-)
             local age
             age=$(format_age "$f")
+            if [[ -f "$STAGE_DIR/children/$tid" ]]; then
+                cmd="[WAIT_DEVICE parent=$(cat "$STAGE_DIR/children/$tid")] $cmd"
+            fi
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
@@ -2429,6 +2530,12 @@ list_tasks() {
             dev=$(grep "^DEVICE=" "$f" | cut -d= -f2-)
             local age
             age=$(format_age "$f")
+            if [[ -f "$STAGE_DIR/children/$tid" ]]; then
+                local parent phase
+                parent=$(cat "$STAGE_DIR/children/$tid")
+                phase=${child_phases[$tid]:-STARTING}
+                cmd="[$phase parent=$parent] $cmd"
+            fi
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
@@ -2443,13 +2550,21 @@ list_tasks() {
 
     # Done (最近 20 个)
     local done_files
-    done_files=$(ls -t "$DONE_DIR"/task_* 2>/dev/null | head -20)
+    if [[ -d "$STAGE_DIR/history" ]]; then
+        done_files=$(stage_cli recent)
+    else
+        done_files=$(ls -t "$DONE_DIR"/task_* 2>/dev/null | head -20)
+    fi
     echo "${C_BOLD}=== Done (recent 20) ===${C_RESET}"
     if [[ -n "$done_files" ]]; then
         while IFS= read -r f; do
-            [[ -f "$f" ]] || continue
+            [[ "$f" == "stage "* || -f "$f" ]] || continue
             has_any=true
             local tid
+            if [[ "$f" == "stage "* ]]; then
+                echo "${f#stage }"
+                continue
+            fi
             tid=$(basename "$f")
             local submit_user exit_code
             submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" | cut -d= -f2-)
@@ -2493,6 +2608,18 @@ list_tasks() {
         echo "${C_DIM}(无任务)${C_RESET}"
     fi
 }
+
+# Route either ID through the parent lifecycle, including before device enqueue.
+case "${1:-}" in
+    --status|--log|--wait|--kill|--cancel)
+        if [[ -n "${2:-}" ]]; then
+            validate_task_id "$2"
+            if is_staged "$2"; then
+                stage_cli "${1#--}" "$2" --timeout "$WAIT_OVERRIDE"
+                exit $?
+            fi
+        fi ;;
+esac
 
 # 主逻辑
 case "${1:-}" in
@@ -2548,10 +2675,13 @@ case "${1:-}" in
         shift
         while [[ "${1:-}" == --* ]]; do
             case "$1" in
-                --days) CLEAN_DAYS="$2"; shift 2 ;;
+                --days)
+                    [[ $# -ge 2 ]] || { echo "缺少 --days 参数" >&2; exit 1; }
+                    CLEAN_DAYS="$2"; shift 2 ;;
                 *) shift ;;
             esac
         done
+        [[ "$CLEAN_DAYS" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "--days 需要非负整数" >&2; exit 1; }
         clean_tasks
         ;;
     --maintenance)
@@ -2599,7 +2729,11 @@ case "${1:-}" in
             else
                 echo "${C_DIM}任务已提交: $task_id (断开后可用 task-submit --wait $task_id 重连)${C_RESET}" >&2
             fi
-            wait_task "$task_id"
+            if [[ "$STAGE_REQUEST" == true ]]; then
+                stage_cli wait "$task_id"
+            else
+                wait_task "$task_id"
+            fi
         else
             echo "$task_id"
         fi

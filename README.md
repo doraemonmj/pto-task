@@ -176,6 +176,15 @@ preserved unchanged. A non-empty exported `PTOAS_ROOT` also takes precedence
 over a conflicting `--ptoas` option, leaving both `PTOAS_ROOT` and `PATH`
 unchanged for that task.
 
+### Stage weights before requesting devices
+
+For jobs that must keep host weights alive across device queueing, use
+`--prepare` and `--memory` with a device request. The CPU parent consumes a
+memory reservation. Only the ready child enters device scheduling. See the
+[Python example](examples/staged_weights.py) and [handoff guide](GUIDE_ZH.md#先准备权重再排卡).
+The host administrator must enable staging. Budget for peak host usage,
+including temporary packing buffers. The reservation does not cap process RSS.
+
 ## Configuration and security
 
 `config/taskqueue.conf` is Bash-style `KEY=value` configuration. Keep it
@@ -184,6 +193,8 @@ credentials in it. The software does not store or print credentials.
 
 | Key | Default | Meaning |
 |---|---:|---|
+| `MEMORY_BUDGET` | `0` | Total host staging reservation, e.g. `256GiB`. Zero disables two-stage submissions |
+| `MAX_STAGING_CONCURRENT` | `2` | Concurrent preparations, excluding parents holding ready data. Zero disables this count limit |
 | `MAX_CONCURRENT` | `10` | Maximum simultaneously running jobs |
 | `SCHEDULER_MODE` | `backfill` | `backfill` for opportunistic throughput, or `pool_aware_reservation` for pool-aware multi-device reservation |
 | `POOL_AWARE_RESERVATION_MIN_DEVICES` | `2` | Minimum request size that creates a reservation in `pool_aware_reservation` |
@@ -257,6 +268,25 @@ does not require changing a daemon-side name list; `setup.sh` installs all
 repository scheduler files. The leading-underscore files (`_core.sh`,
 `_priority.sh`) cannot be selected as a mode. Installed scheduler files and
 their directory must remain root-owned and not group/world-writable.
+
+### Staging lifecycle
+
+`staging.py` handles client commands and dispatches daemon operations. The daemon
+advances parents in `staging_scheduler.py` before each device scheduling pass.
+Only a validated, ready child enters the ordinary pending queue. The device
+scheduler rechecks the handoff at claim time in a separate process that can
+drop privileges.
+
+- `staging_store.py` owns queue paths, record recovery, allowed transitions and
+  the pending definition shared by cancellation and submission limits.
+- `staging_worker.py` manages the preparation process, manifest validation and
+  reader leases. Releasing a device and retiring the last reader are separate
+  events. The memory reservation lasts through worker cleanup.
+- `task_staging.py` is the standalone Python API for workloads.
+
+When adding a parent phase, update `TRANSITIONS`, its handler in `advance`,
+and the reservation accounting in `tick`. Check restart and cancellation at
+the new boundary with `tests/test_staging*.py`.
 
 ### Priority queue
 
