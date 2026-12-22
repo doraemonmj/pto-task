@@ -217,6 +217,7 @@ def main():
     )
     parser.add_argument("arg", nargs="?")
     parser.add_argument("--budget")
+    parser.add_argument("--submit-limits", type=Path)
     parser.add_argument("--slots", type=int)
     parser.add_argument("--grace", type=int)
     parser.add_argument("--mode")
@@ -237,7 +238,8 @@ def main():
         from staging_scheduler import tick
 
         tick(
-            store, budget=args.budget, slots=args.slots, mode=args.mode, grace=args.grace, paused=args.paused
+            store, budget=args.budget, slots=args.slots, mode=args.mode, grace=args.grace, paused=args.paused,
+            submit_limits=args.submit_limits,
         )
     elif args.op == "size":
         requested = size(args.arg)

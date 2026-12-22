@@ -253,7 +253,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
 
 管理:
   task-submit --list                           查看调度、父子任务内存预算、提交限制、日志清理及队列
-  超过提交频率或排队数量上限时返回 75，不入队；--run 也不会进入等待。
+  账号被禁止提交或超过提交频率、排队数量上限时返回 75，不入队；--run 也不会进入等待。
   task-submit --priority [list]                查看优先排队授权及剩余时间
   sudo task-submit --priority grant <user> [--days N]  授权优先排队（默认/最多 14 天）
   sudo task-submit --priority revoke <user>    立即撤销授权

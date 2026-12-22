@@ -38,6 +38,7 @@ if [[ -z "$STATE_DIR" ]]; then
 fi
 LOGS_DIR="${LOGS_DIR:-${STATE_DIR%/state}/logs}"
 PENDING_DIR="$STATE_DIR/pending"
+SUBMIT_LIMITS_FILE="$CONFIG_DIR/submit-limits.toml"
 RUNNING_DIR="$STATE_DIR/running"
 DONE_DIR="$STATE_DIR/done"
 KILL_DIR="$STATE_DIR/kill"
@@ -105,6 +106,7 @@ stage_tick() {
     local -a flags=()
     [[ -e "$MAINT_FILE" || "${1:-}" == paused ]] && flags+=(--paused)
     stage_daemon tick --budget "$MEMORY_BUDGET" --slots "$MAX_STAGING_CONCURRENT" \
+        --submit-limits "$SUBMIT_LIMITS_FILE" \
         --mode "$TASK_EXECUTION_MODE" --grace "$KILL_GRACE" "${flags[@]}" 2>>"$LOG_FILE"
 }
 IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
@@ -1008,6 +1010,17 @@ start_pending_task() {
     # The claim preserves the submitter's file ownership. Capture it before
     # rewriting DEVICE, which can replace the inode. Ignore client-supplied names.
     local hard_cap=$MAX_TIME_HARD_CAP owner entry claimed="$RUNNING_DIR/$task_id"
+    # Only the explicit deny can affect dispatch. Avoid a Python process for
+    # ordinary quota-only policies. Check before rewriting the claimed file.
+    if [[ -f "$SUBMIT_LIMITS_FILE" && $(<"$SUBMIT_LIMITS_FILE") =~ =[[:blank:]]*-1([[:space:]#]|$) ]]; then
+        local rejection
+        if ! rejection=$(command -p python3 -I -B "$SCRIPT_DIR/submit_limits.py" check \
+                "$SUBMIT_LIMITS_FILE" "$claimed" 2>&1); then
+            parse_task_file "$claimed"
+            write_reject "$task_id" "$rejection" 75
+            return 1
+        fi
+    fi
     if (( ${#USER_RUNTIME_CAPS[@]} )); then
         if [[ -L "$claimed" ]] || ! owner=$(stat -c '%h:%U' -- "$claimed") ||
            [[ "$owner" != 1:* || "$owner" == 1:UNKNOWN ]]; then

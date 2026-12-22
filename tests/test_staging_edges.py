@@ -7,6 +7,7 @@ import io
 import mmap
 import os
 from pathlib import Path
+import pwd
 import signal
 import subprocess
 import sys
@@ -214,6 +215,47 @@ class StorageEdges(unittest.TestCase):
 
 
 class QueueEdges(StagingFixture):
+    def test_daemon_checks_pending_owner_and_honors_hot_exemption(self):
+        # Simulate an older submitter that published before a policy change.
+        plain = self.call("--no-device", "touch unexpected")
+        pending = self.state / "pending" / plain
+        pending.write_text(pending.read_text().replace(f"SUBMIT_USER={pwd.getpwuid(os.getuid()).pw_name}",
+                                                       "SUBMIT_USER=exempt"))
+        staged = self.call(*self.args("denied"))
+        policy = self.config.parent / "submit-limits.toml"
+        deny = "[default]\nenabled=true\nmax_submits_per_minute=-1\n[users.exempt]\nenabled=false\n"
+        policy.write_text(deny)
+        self.start_daemon()
+        self.assertEqual(self.done(plain)["EXIT_CODE"], "75")
+        self.assertIn("禁止提交", self.call("--log", plain))
+        self.assertFalse((self.root / "unexpected").exists())
+        result = self.wait_phase(staged, "DONE")
+        self.assertEqual((result["reason"], result["code"]), ("submission_denied", 75))
+        self.assertFalse((self.root / "prepared-denied").exists())
+        self.assertFalse(list((self.state / "running").glob("task_*")))
+        self.assertFalse(list((self.state / "pending").glob("*")))
+        policy.write_text(deny + f'[users."{pwd.getpwuid(os.getuid()).pw_name}"]\nmax_submits_per_minute=2\n')
+        self.call("--no-device", "--run", "true")
+        self.call(*self.args("allowed", "--run"))
+
+    def test_hot_deny_releases_preparation_but_preserves_running_child(self):
+        hold = self.root / "hold-running"
+        hold.touch()
+        self.start_daemon()
+        running = self.call(*self.args("running"))
+        self.wait_for(lambda: (self.root / "running-running").exists())
+        queued = self.call(*self.args("waiting"))
+        self.wait_phase(queued, "HOLDING")
+        (self.config.parent / "submit-limits.toml").write_text("[default]\nenabled=true\nmax_pending=-1\n")
+        rejected = self.wait_phase(queued, "DONE")
+        self.assertEqual((rejected["reason"], rejected["code"]), ("submission_denied", 75))
+        self.assertFalse((self.stage / "jobs" / queued).exists())
+        self.assertFalse((self.root / "running-waiting").exists())
+        self.assertIn("已预约：8 KiB", self.call("--list"))
+        hold.unlink()
+        self.assertEqual(self.wait_phase(running, "DONE")["code"], 0)
+        self.assertIn("已预约：0 B", self.call("--list"))
+
     def test_missing_budget_defaults_to_auto(self):
         self.config.write_text(self.config.read_text().replace("MEMORY_BUDGET=16KiB\n", ""))
         self.env["MEMORY_BUDGET"] = "0"

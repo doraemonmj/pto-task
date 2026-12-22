@@ -8,6 +8,7 @@ import time
 
 import staging_worker as worker
 from staging_store import atomic, clock, fields, marker, reserved_bytes, stamp
+from submit_limits import load_policy
 
 
 def allocate_child(store, j):
@@ -270,14 +271,27 @@ def advance(store, j, *, budget, mode, grace, can_launch):
         release(store, j, grace)
 
 
-def tick(store, *, budget, slots, mode, grace, paused=False):
+def tick(store, *, budget, slots, mode, grace, paused=False, submit_limits=None):
     jobs, unreadable = store.reconcile()
+    policy = None
+    if submit_limits is not None and submit_limits.exists():
+        try:
+            policy = load_policy(submit_limits)
+        except (OSError, ValueError) as exc:
+            # A bad edit must not prevent existing producers from releasing memory.
+            print(f"staging admission paused: {exc}", file=sys.stderr)
+            paused = True
     active = jobs.values()
     used = reserved_bytes(active)
     preparing = sum(j["phase"] == "STAGING" for j in active)
     for j in sorted(active, key=lambda r: (r["start"], r["id"])):
         old = j["phase"]
         try:
+            # initialize() verified the account against the original request owner.
+            if policy:
+                base, users = policy
+                if users.get(j["user"], base).denied and store.is_pending(j):
+                    fail(store, j, "submission_denied", 75)
             can_launch = (
                 not paused
                 and not unreadable

@@ -91,6 +91,39 @@ class SubmitLimitsTests(unittest.TestCase):
             self.cli("true")
         self.assertIn("提交频率已达上限", self.cli("true", alias=True, code=75).stderr)
 
+    def test_deny_either_limit_before_charging_or_publishing(self):
+        for key in ("max_submits_per_minute", "max_pending"):
+            with self.subTest(key=key):
+                self.policy.write_text(f"[default]\nenabled=true\n{key}=-1\n")
+                listed = self.cli("--list").stdout
+                self.assertIn("提交限制 │ 默认禁止提交", listed)
+                self.assertNotIn("-1 次/分钟", listed)
+                self.assertNotIn("-1 个", listed)
+                for args in (("--no-device", "true"), ("--device", "auto", "--run", "true"),
+                             ("--memory", "1MiB", "--prepare", "true", "--device", "auto", "true")):
+                    result = self.cli(*args, code=75, alias="--device" in args)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("禁止提交", result.stderr)
+                self.assertFalse(list(self.pending.iterdir()))
+                self.assertFalse(list((self.state / "locks").glob("submit-*")))
+
+    def test_deny_inheritance_exemption_and_hot_restore(self):
+        defaults = "[default]\nenabled=true\nmax_pending=-1\nmax_submits_per_minute=1\n"
+        user = f'[users."{USER}"]\n'
+        self.policy.write_text(defaults + user + "max_submits_per_minute=0\n")
+        self.assertIn(f"{USER}（禁止提交）", self.cli("--list").stdout)
+        self.cli("true", code=75)
+        self.policy.write_text(defaults + user + "max_pending=0\n")
+        task = self.cli("true").stdout.strip()
+        self.assertIn("提交频率已达上限", self.cli("true", code=75).stderr)
+        self.policy.write_text(defaults + user + "enabled=false\n")
+        self.cli("true")
+        self.policy.write_text(f"[default]\nenabled=false\n{user}enabled=true\nmax_pending=-1\n")
+        self.cli("true", code=75)
+        self.cli("--cancel", task)
+        self.policy.write_text("[default]\nenabled=false\nmax_pending=-1\n")
+        self.cli("true")
+
     def test_pending_limit_across_minutes(self):
         limits = Limits(enabled=True)
         self.assertEqual(limits.max_submits_per_minute, 3)
@@ -286,7 +319,8 @@ max_pending = 0
         self.assertEqual(list((self.state / "locks").rglob("at-*")), [])
 
     def test_invalid_policy(self):
-        for value in ("enabled = yes", "max_pending = -1", "max_pending = 1\nmax_pending = 2",
+        for value in ("enabled = yes", "max_pending = -2", "max_submits_per_minute = -01",
+                      "max_pending = -0", "max_pending = 1\nmax_pending = 2",
                       "max_submit = 3", "[users.bad]\nenabled = on"):
             self.policy.write_text("[default]\n" + value + "\n")
             self.assertIn("配置无效", self.cli("true", code=1).stderr)

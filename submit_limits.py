@@ -27,9 +27,15 @@ class Limits:
     max_submits_per_minute: int = 3
     max_pending: int = 6
 
+    @property
+    def denied(self):
+        return self.enabled and -1 in (self.max_submits_per_minute, self.max_pending)
+
     def describe(self):
         if not self.enabled:
             return "不限流"
+        if self.denied:
+            return "禁止提交"
         rate = self.max_submits_per_minute
         frequency = f"{rate} 次/分钟" if rate else "提交频率不限"
         pending = f"最多排队 {self.max_pending} 个" if self.max_pending else "排队数量不限"
@@ -59,7 +65,7 @@ def load_policy(path):
         if key == "enabled" and value in ("true", "false"):
             fields[key] = value == "true"
         elif (key in ("max_pending", "max_submits_per_minute")
-              and re.fullmatch(r"0|[1-9][0-9]{0,18}", value) and int(value) < 2**63):
+              and re.fullmatch(r"-1|0|[1-9][0-9]{0,18}", value) and int(value) < 2**63):
             fields[key] = int(value)
         else:
             raise ValueError(invalid)
@@ -68,7 +74,9 @@ def load_policy(path):
 
 
 def show_policy(base, users):
-    if base.enabled:
+    if base.denied:
+        print("默认禁止提交")
+    elif base.enabled:
         rate = f"{base.max_submits_per_minute} 次/分钟" if base.max_submits_per_minute else "不限"
         pending = f"{base.max_pending} 个" if base.max_pending else "不限"
         print(f"开启\t提交频率：{rate}\t排队上限：{pending}")
@@ -80,6 +88,13 @@ def show_policy(base, users):
 
 class LimitExceeded(Exception):
     pass
+
+
+def check_access(uid, base, users):
+    limits = users.get(pwd.getpwuid(uid).pw_name, base) if users else base
+    if limits.denied:
+        raise LimitExceeded("当前账号禁止提交任务")
+    return limits
 
 
 def count_pending(pending, uid):
@@ -151,7 +166,7 @@ def user_lock(state, uid):
 
 def admit(state, task_id, base, users, queue_id=None):
     uid = os.getuid()
-    limits = users.get(pwd.getpwuid(uid).pw_name, base) if users else base
+    limits = check_access(uid, base, users)
     rate, cap = limits.max_submits_per_minute, limits.max_pending
     if not limits.enabled or not (rate or cap):
         return publish(state, task_id, queue_id)
@@ -174,6 +189,12 @@ if __name__ == "__main__":
         policy = load_policy(Path(sys.argv[2]))
         if sys.argv[1] == "show":
             show_policy(*policy)
+        elif sys.argv[1] == "check":
+            # The daemon owns the claim. Never trust SUBMIT_USER or charge a second time.
+            info = Path(sys.argv[3]).lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("无法验证任务文件属主")
+            check_access(info.st_uid, *policy)
         elif sys.argv[1] == "submit" and TASK_ID.fullmatch(sys.argv[4]):
             task = sys.argv[4]
             queue_id = sys.argv[5] if len(sys.argv) > 5 else task

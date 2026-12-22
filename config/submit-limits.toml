@@ -1,5 +1,6 @@
 # 每个账号分别计数。修改后下一次提交和 --list 立即生效。
 # enabled = false 关闭两项限制；单项为 0 时仅关闭该项。
+# enabled = true 时，任一项填 -1 禁止提交。用户可单独覆盖该项或关闭限流。
 [default]
 enabled = false
 max_submits_per_minute = 3
