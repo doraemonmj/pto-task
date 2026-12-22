@@ -2712,8 +2712,9 @@ case "${1:-}" in
                 printf 'MEMORY_BUDGET=%s (client configuration, 0 disables staging)\n\n' "${MEMORY_BUDGET:-0}"
                 # Keep the concise view and the full skill in sync.
                 exec awk '
-                    /^## / { show = ($0 == "## Optional weight staging") }
-                    show { print; found = 1 }
+                    /^# / { show = 1 }
+                    /^## / { show = ($0 == "## Optional weight staging"); if (show) found = 1 }
+                    show { print }
                     END { if (!found) exit 1 }
                 ' "$skill_file" ;;
             *) echo "用法: task-submit --skill [staging]" >&2; exit 1 ;;

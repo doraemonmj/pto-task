@@ -1,4 +1,4 @@
 interface:
   display_name: "PTO Task Operations"
   short_description: "Submit NPU jobs and stage host weights before device allocation"
-  default_prompt: "Use $pto-task-operations to check pto-filepin for resident weights first, then choose an ordinary NPU job or a CPU preparation parent with one device child. Read task-submit --skill staging for the staged workflow."
+  default_prompt: "Use $pto-task-operations to reserve cards only for device work. Check pto-filepin before staging weights. Avoid /tmp, release unused memory and remove only this job's temporary files."

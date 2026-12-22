@@ -37,17 +37,28 @@ grep -q '^MAX_STAGING_CONCURRENT=2 ' "$INSTALL_ROOT/config/taskqueue.conf"
 grep -q '^name: pto-task-operations$' "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md"
 "$BIN_DIR/task-submit" --skill > "$TEST_ROOT/full-skill"
 cmp "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md" "$TEST_ROOT/full-skill"
+check_skill_intro() {
+    local first_heading
+    first_heading="$(grep -m1 '^#' "$1")"
+    [[ "$first_heading" == '# Reserve cards only for device work' ]]
+    grep -Fq '/tmp' "$1"
+    grep -Fq 'host and device memory' "$1"
+    grep -Fq 'disposable files' "$1"
+}
+check_skill_intro "$TEST_ROOT/full-skill"
 for client in task-submit pto-task; do
     "$BIN_DIR/$client" --help > "$TEST_ROOT/help"
     grep -Fq 'task-submit --skill staging' "$TEST_ROOT/help"
     "$BIN_DIR/$client" --skill staging > "$TEST_ROOT/staging-skill"
     ! grep -Fq 'pto-filepin list' "$TEST_ROOT/help" || exit 1
+    check_skill_intro "$TEST_ROOT/staging-skill"
+    ! grep -Fq '## Ordinary job' "$TEST_ROOT/staging-skill" || exit 1
     grep -Fq 'pto-filepin list' "$TEST_ROOT/staging-skill"
     grep -Fq 'MEMORY_BUDGET=auto ' "$TEST_ROOT/staging-skill"
     grep -Fq 'at most one device child' "$TEST_ROOT/staging-skill"
     grep -Fq 'job.ready_and_wait(' "$TEST_ROOT/staging-skill"
     grep -Fq 'job.attach(' "$TEST_ROOT/staging-skill"
-    ! grep -Fq '## Use the allocated cards' "$TEST_ROOT/staging-skill" || exit 1
+    ! grep -Fq '## Job controls' "$TEST_ROOT/staging-skill" || exit 1
 done
 printf 'MEMORY_BUDGET=32GiB\n' > "$TEST_ROOT/staging.conf"
 TASKQUEUE_CONF="$TEST_ROOT/staging.conf" "$BIN_DIR/task-submit" --skill staging > "$TEST_ROOT/enabled"
