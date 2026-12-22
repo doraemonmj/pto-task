@@ -96,6 +96,42 @@ class StagingFixture(QueueFixture):
 
 
 class StagingTests(StagingFixture):
+    def test_plain_device_job_runs_while_staging_budget_is_full(self):
+        pause = self.root / "pause-full"
+        pause.touch()
+        self.start_daemon()
+        first = self.call(*self.args("full", "--memory", "16KiB"))
+        self.wait_for(lambda: self.state_of(first).get("child"))
+        second = self.call(*self.args("waiting"))
+        self.wait_phase(second, "WAIT_MEMORY")
+
+        # A preparing parent owns neither the single execution slot nor card 0.
+        plain = self.call("--device", "auto", 'echo "plain=$TASK_DEVICE"; exit 7')
+        self.assertEqual(self.done(plain)["EXIT_CODE"], "7")
+        self.assertIn("plain=0", self.call("--wait", plain, code=7))
+        self.assertEqual(self.state_of(second)["phase"], "WAIT_MEMORY")
+        self.assertRegex(self.call("--list"), r"已预约：16 KiB +剩余额度：0 B")
+        pause.unlink()
+        for job in (first, second):
+            self.assertEqual(self.wait_phase(job, "DONE")["code"], 0)
+
+    def test_find_and_cancel_plain_job_with_staged_submission(self):
+        marker = "workspace[1]/run"
+        plain = self.call("--no-device", "echo " + "x" * 100 + marker)
+        staged = self.call(*self.args("other"))
+        self.assertEqual(self.call("--find", marker), plain)
+        self.assertEqual(self.call("--find", "case.py"), staged)
+        pending = self.state / "pending" / plain
+        self.assertTrue(pending.with_suffix(".env").exists())
+        self.call("--cancel", plain)
+        self.assertFalse(pending.exists())
+        self.assertFalse(pending.with_suffix(".env").exists())
+        self.assertEqual(self.call("--find", marker), "")
+        self.assertEqual(self.call("--find", "case.py"), staged)
+        self.start_daemon()
+        self.assertEqual(self.wait_phase(staged, "DONE")["code"], 0)
+        self.assertFalse((self.state / "done" / plain).exists())
+
     def test_handoff_and_exit(self):
         self.start_daemon()
         task = self.call(*self.args("basic"))

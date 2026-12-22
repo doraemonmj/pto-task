@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_ROOT="$(mktemp -d)"
 DAEMON_PID=""
+unset TASKQUEUE_DEVICE_POOL TASKQUEUE_DEVICE_CONF TASKQUEUE_IGNORE_WHITELIST
 
 cleanup() {
     if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
@@ -37,6 +38,9 @@ cat > "$CONFIG_FILE" <<EOF
 STATE_DIR="$STATE_DIR"
 LOGS_DIR="$LOGS_DIR"
 MAX_CONCURRENT=1
+# Keep the test user's credentials without requiring a host HwHiAiUser group.
+TASK_EXECUTION_MODE=root
+USAGE_SAMPLING_ENABLED=false
 AVAILABLE_DEVICES="0,1,2,3"
 EOF
 
@@ -174,7 +178,7 @@ EOF
 task_id=$(
     cd "$SEQUENCE_DIR"
     TASKQUEUE_CONF="$CONFIG_FILE" "$REPO_DIR/task-submit.sh" \
-        --device auto --device-num 2 'true'
+        --device auto --device-num 2 'test "$TASK_DEVICE" = 0,2'
 )
 task_file="$STATE_DIR/pending/$task_id"
 grep -Fxq 'DEVICE=0,2' "$task_file"
@@ -203,7 +207,7 @@ ignore_task_id=$(
     cd "$IGNORE_DIR"
     TASKQUEUE_CONF="$CONFIG_FILE" TASKQUEUE_DEVICE_POOL=2 \
         "$REPO_DIR/task-submit.sh" --ignore-whitelist \
-        --device auto --device-num 1 'true'
+        --device auto --device-num 1 'test "$TASK_DEVICE" = 1'
 )
 ignore_task_file="$STATE_DIR/pending/$ignore_task_id"
 grep -Fxq 'DEVICE=1' "$ignore_task_file"
@@ -253,12 +257,14 @@ wait "$DAEMON_PID" || true
 DAEMON_PID=""
 
 done_file="$STATE_DIR/done/$task_id"
+grep -Fxq 'EXIT_CODE=0' "$done_file"
 grep -Fxq 'DEVICE_POLICY_WHITELIST=0,1,2,3' "$done_file"
 grep -Fxq 'DEVICE_POLICY_BLACKLIST=' "$done_file"
 grep -Fxq 'DEVICE_POLICY_IGNORE_WHITELIST=0' "$done_file"
 grep -Fxq 'DEVICE_POLICY_ENV_POOL=' "$done_file"
 
 ignore_done_file="$STATE_DIR/done/$ignore_task_id"
+grep -Fxq 'EXIT_CODE=0' "$ignore_done_file"
 grep -Fxq 'DEVICE_POLICY_WHITELIST=0' "$ignore_done_file"
 grep -Fxq 'DEVICE_POLICY_BLACKLIST=3' "$ignore_done_file"
 grep -Fxq 'DEVICE_POLICY_IGNORE_WHITELIST=1' "$ignore_done_file"

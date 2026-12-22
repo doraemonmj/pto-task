@@ -109,6 +109,7 @@ SCHEDULER_MODE=backfill
 KILL_GRACE=5
 MAX_TIME_HARD_CAP=0
 TASK_EXECUTION_MODE=root
+USAGE_SAMPLING_ENABLED=false
 AVAILABLE_DEVICES="0,1,2,3,4,5,6,7"
 EOF
     printf '%s' "$case_root"
@@ -147,14 +148,14 @@ EOF
 }
 
 # --- 场景 1：正常收尾期间不得被误判为孤儿 -----------------------------------
-# leader 立刻 exit 0，但留下一个无视 SIGTERM 的后代。run_task 的 sweep_task 会
+# leader 等后代装好 SIGTERM 处理再退出，避免调度速度影响用例。run_task 的 sweep_task 会
 # SIGTERM → 等满 KILL_GRACE(5s) → SIGKILL，整个窗口远超 reap 的 ~1s 宽限。
 run_finishing_task_not_reaped() {
     local case_root task_id done_file task_log
     case_root=$(setup_case finishing 2)
     task_id=task_20260101_000001_1
     submit "$case_root" "$task_id" 0 \
-        'bash -c '"'"'trap "" TERM; sleep 60'"'"' >/dev/null 2>&1 & exit 0'
+        '(trap "" TERM; touch child-ready; exec sleep 60) >/dev/null 2>&1 & while [[ ! -e child-ready ]]; do sleep .02; done'
     start_daemon "$case_root"
 
     done_file="$case_root/state/done/$task_id"
@@ -246,9 +247,10 @@ EOF
         chmod 644 "$case_root/state/running/$task_id"
     }
 
+    # 等一次真实调度完成，确保走的是 reap_orphans 而不是启动时的 reconcile_running。
+    submit "$case_root" task_20260101_000000_0 0 true
     start_daemon "$case_root"
-    # 落在 daemon 启动之后，确保走的是 reap_orphans 而不是启动时的 reconcile_running。
-    sleep 1
+    wait_for_path "$case_root/state/done/task_20260101_000000_0"
     write_stale task_20260101_000003_3 6 "TASK_PID=$dead_pid"
     write_stale task_20260101_000004_4 7 ""
 
