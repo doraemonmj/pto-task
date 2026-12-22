@@ -217,15 +217,21 @@ can read the policy. The next submission or `--list` reads the file.
 Set `enabled = true` in `[default]` or just in `[users.alice]`.
 Each user inherits omitted fields. Set `enabled = false` to exempt a user or
 set either numeric limit to zero to disable only that check.
+With limits enabled, setting either numeric field to `-1` denies all new
+submissions for the account. For an allowlist, deny by default and set
+`enabled = false` for exempt users, or override the negative field with a
+nonnegative value to keep the other limit. Other negative values are invalid.
 
 Both CLI aliases count all jobs per UID, including CPU jobs.
 `max_submits_per_minute` counts accepted submissions over a rolling 60 seconds
 using a monotonic clock. The window resets on host reboot.
 `max_pending` counts only queued tasks. Cancellation frees a pending slot
 immediately and leaves the submission in the rolling window. A refusal prints
-the reason on stderr and exits 75 without a task ID. These are cooperative
-client checks. Direct writes to the shared queue bypass them. Scheduling,
-priority and already queued tasks are unchanged.
+the reason on stderr and exits 75 without a task ID. Positive quotas are
+client checks. The daemon also enforces explicit denials using the queue
+file owner before dispatch and during staging. A denied pending task can
+therefore finish with exit 75, including while preparing or waiting for
+a device. Running ordinary jobs and running device children continue.
 
 `MAX_CONCURRENT_8_CARD_TASKS` is deliberately disabled by default. A host may
 set it to `1` in its preserved local `config/taskqueue.conf` to keep a second
