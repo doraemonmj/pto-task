@@ -22,6 +22,8 @@ from staging_store import ID, StageStore, clock, fields, marker, reserved_bytes,
 
 def describe(j, status):
     child = j["child"] or "-"
+    if j.get("wait_reason") and (j["phase"] == "WAIT_MEMORY" or j.get("reason") == "memory_timeout"):
+        status = "wait=" + j["wait_reason"]
     print(
         f"{j['id']}  {j['phase']}  [user={j['user']}] {j.get('memory', '')}  child={child} {status}"
         f"  {j.get('reason', '')} {j['prepare']}"
@@ -134,7 +136,9 @@ def follow(store, job, task, timeout, interactive):
         if task != job and store.result(task).exists():
             return int(store.read_history(task, store.done / task, "", fields)["EXIT_CODE"])
         if j["phase"] == "DONE":
-            print(f"=== {job} {j.get('reason', 'completed')} (exit={j['code']}) ===")
+            wait = j.get("wait_reason") if j.get("reason") == "memory_timeout" else None
+            detail = f" wait={wait}" if wait else ""
+            print(f"=== {job} {j.get('reason', 'completed')}{detail} (exit={j['code']}) ===")
             return j["code"]
         if forward and j["child"]:
             forward = forward_input(store.state / "fifo" / j["child"])
@@ -221,6 +225,7 @@ def main():
     parser.add_argument("--slots", type=int)
     parser.add_argument("--grace", type=int)
     parser.add_argument("--cleanup-grace", type=int)
+    parser.add_argument("--lookahead", type=int, default=0)
     parser.add_argument("--mode")
     parser.add_argument("--no-accounting", action="store_true")
     parser.add_argument("--paused", action="store_true")
@@ -245,6 +250,8 @@ def main():
             mode=args.mode,
             grace=args.grace,
             cleanup_grace=args.cleanup_grace,
+            lookahead=args.lookahead,
+            order=sys.stdin if args.lookahead else (),
             paused=args.paused,
             submit_limits=args.submit_limits,
         )

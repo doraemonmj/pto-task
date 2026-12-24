@@ -146,6 +146,15 @@ scheduler_order_pending_tasks() {
         files+=("$file")
         [[ -f "${PENDING_DIR%/*}/staging/children/${file##*/}" ]] && has_staged=1
     done
+    # Only the read-only preload snapshot includes parents. Dispatch and
+    # --list still see device requests strictly from child publication onward.
+    if [[ "${2:-}" == preload ]]; then
+        for file in "$PENDING_DIR"/stage_task_*; do
+            [[ "${file##*/}" =~ ^stage_task_[0-9]{8}_[0-9]{6}_[0-9]+$ && -f "$file" ]] || continue
+            files+=("$file")
+            has_staged=1
+        done
+    fi
     (( ${#files[@]} )) || return 0
 
     # A child ID can precede publication by minutes. Order mixed queues by

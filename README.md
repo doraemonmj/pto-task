@@ -212,6 +212,7 @@ credentials in it. The software does not store or print credentials.
 |---|---:|---|
 | `MEMORY_BUDGET` | `auto` | Shared staging budget. Auto uses 1/8 of physical RAM up to 256 GiB. A fixed size such as `80GiB` overrides auto. Set `0` to disable staging. Upgrades preserve explicit values, including zero. |
 | `MAX_STAGING_CONCURRENT` | `2` | Concurrent preparations, excluding parents holding ready data. Zero disables this count limit |
+| `STAGING_LOOKAHEAD` | `3` | Number of pending device requests considered for preloading across all card counts and pools. Zero restores eager preparation. Reload with SIGHUP. |
 | `MAX_CONCURRENT` | `10` | Maximum simultaneously running jobs |
 | `SCHEDULER_MODE` | `backfill` | `backfill` for opportunistic throughput, or `pool_aware_reservation` for pool-aware multi-device reservation |
 | `POOL_AWARE_RESERVATION_MIN_DEVICES` | `2` | Minimum request size that creates a reservation in `pool_aware_reservation` |
@@ -306,7 +307,26 @@ drop privileges.
 - `staging_worker.py` manages the preparation process, manifest validation and
   reader leases. Releasing a device and retiring the last reader are separate
   events. The memory reservation lasts through worker cleanup.
+- `staging_preload.py` uses the scheduler's priority and aging order to
+  select parents for preparation. `admission_ranks` accepts a replacement
+  for the `by_position` predictor. Memory and concurrency checks still apply.
 - `task_staging.py` is the standalone Python API for workloads.
+
+With the default `STAGING_LOOKAHEAD=3`, all card counts and pools share
+one preload window. Each pending device request takes one position. A
+staged job counts once from parent submission until its child is claimed.
+CPU-only jobs and running jobs take no positions. For example, a four-card
+parent behind a single-card and a two-card request can apply for memory.
+A new request in fourth place waits without reserving memory.
+
+Each pass checks eligible parents in queue order against the remaining
+memory budget and preparation slots. A later priority submission can move
+ahead of waiting parents. Existing preparations keep their reservations
+through cleanup. Ready children can still run when memory is exhausted.
+Planning does not reserve cards or change device scheduling. Device queue
+time starts when the child is published. Waiting for a preload turn counts
+toward `--memory-timeout`. On timeout, `--status` and `--wait` report the
+last wait reason along with the existing `memory_timeout` result and exit code 124.
 
 When adding a parent phase, update `TRANSITIONS`, its handler in `advance`,
 and the reservation accounting in `tick`. Check restart and cancellation at

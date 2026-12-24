@@ -7,6 +7,7 @@ import sys
 import time
 
 import staging_worker as worker
+from staging_preload import admission_ranks
 from staging_store import atomic, clock, fields, marker, reserved_bytes, stamp
 from submit_limits import load_policy
 
@@ -241,17 +242,30 @@ def monitor_child(store, j):
         fail(store, j, "device_queue_timeout", 124)
 
 
-def admit(store, j, budget, mode, can_launch):
+def admit(store, j, budget, mode, wait_reason):
     check_cancel(store, j)
+    # A new submission can miss one ordering snapshot. A lost inbox entry
+    # can never appear in a later one, even if the private copy is intact.
+    if wait_reason == "preload_turn" and not store.request(j["id"]).is_file():
+        fail(store, j, "request_lost")
     if j["reserved"] > budget:
         fail(store, j, "over_budget")
     if expired(j, "MEMORY_TIMEOUT"):
+        if wait_reason:
+            j.setdefault("wait_reason", wait_reason)
         fail(store, j, "memory_timeout", 124)
-    if can_launch and "reason" not in j:
+    if "reason" in j:
+        return
+    if wait_reason:
+        if j.get("wait_reason") != wait_reason:
+            j["wait_reason"] = wait_reason
+            store.save(j)
+    else:
+        j.pop("wait_reason", None)
         worker.launch(store, j, mode)
 
 
-def advance(store, j, *, budget, mode, grace, cleanup_grace, can_launch):
+def advance(store, j, *, budget, mode, grace, cleanup_grace, wait_reason):
     job = j["id"]
     if j["phase"] == "DONE":
         store.finish(j)
@@ -264,7 +278,7 @@ def advance(store, j, *, budget, mode, grace, cleanup_grace, can_launch):
     if j["child"] and not (store.children / j["child"]).exists():
         atomic(store.children / j["child"], job)
     if j["phase"] == "WAIT_MEMORY":
-        admit(store, j, budget, mode, can_launch)
+        admit(store, j, budget, mode, wait_reason)
         if "reason" not in j:
             return
     elif j["phase"] == "STAGING":
@@ -278,7 +292,22 @@ def advance(store, j, *, budget, mode, grace, cleanup_grace, can_launch):
         release(store, j, grace, cleanup_grace)
 
 
-def tick(store, *, budget, slots, mode, grace, cleanup_grace=None, paused=False, submit_limits=None):
+def admission_wait(j, paused, ranks, remaining, slots, preparing):
+    if paused:
+        return "admission_paused"
+    if ranks is not None and j["id"] not in ranks:
+        return "preload_turn"
+    if j["reserved"] > remaining:
+        return "memory_budget"
+    if slots and preparing >= slots:
+        return "prepare_slots"
+    return None
+
+
+def tick(
+    store, *, budget, slots, mode, grace, cleanup_grace=None, paused=False,
+    submit_limits=None, lookahead=0, order=(),
+):
     jobs, unreadable = store.reconcile()
     policy = None
     if submit_limits is not None and submit_limits.exists():
@@ -288,10 +317,19 @@ def tick(store, *, budget, slots, mode, grace, cleanup_grace=None, paused=False,
             # A bad edit must not prevent existing producers from releasing memory.
             print(f"staging admission paused: {exc}", file=sys.stderr)
             paused = True
+    paused = paused or unreadable
+    ranks = None
+    if lookahead and not paused:
+        try:
+            ranks = admission_ranks(store, jobs, order, lookahead)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            print(f"staging admission paused: {exc}", file=sys.stderr)
+            paused = True
+    priority = ranks or {}
     active = jobs.values()
     used = reserved_bytes(active)
     preparing = sum(j["phase"] == "STAGING" for j in active)
-    for j in sorted(active, key=lambda r: (r["start"], r["id"])):
+    for j in sorted(active, key=lambda r: (priority.get(r["id"], lookahead), r["start"], r["id"])):
         old = j["phase"]
         try:
             # initialize() verified the account against the original request owner.
@@ -299,15 +337,10 @@ def tick(store, *, budget, slots, mode, grace, cleanup_grace=None, paused=False,
                 base, users = policy
                 if users.get(j["user"], base).denied and store.is_pending(j):
                     fail(store, j, "submission_denied", 75)
-            can_launch = (
-                not paused
-                and not unreadable
-                and j["reserved"] <= budget - used
-                and (slots == 0 or preparing < slots)
-            )
+            wait_reason = admission_wait(j, paused, ranks, budget - used, slots, preparing)
             advance(
                 store, j, budget=budget, mode=mode, grace=grace,
-                cleanup_grace=cleanup_grace, can_launch=can_launch,
+                cleanup_grace=cleanup_grace, wait_reason=wait_reason,
             )
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError) as exc:
             print(f"stage failure {j['id']}: {exc}", file=sys.stderr)
