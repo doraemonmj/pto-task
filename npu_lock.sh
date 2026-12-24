@@ -329,6 +329,15 @@ for dev in "${need_lock[@]}"; do
     fi
 
     stage_lock_event "$dev" acquired
+    # A prior controller may have died while this job waited on flock.
+    # Ordinary jobs cannot repair a late marker. Never start them on it.
+    # The daemon launches the privileged controller with a clean environment.
+    if [[ "${TASKQUEUE_INSIDE:-}" == 1 ]] &&
+       [[ -e "$LOCK_DIR/aic-frequency/.aic-restore-$dev" ||
+          -L "$LOCK_DIR/aic-frequency/.aic-restore-$dev" ]]; then
+        echo "[npu-lock] device $dev needs frequency recovery, retry the job" >&2
+        exit 125
+    fi
     # Replace stale metadata only after flock succeeds. /proc/self/fd keeps the
     # write tied to the inode we locked instead of resolving the path again.
     printf 'pid=%s user=%s time=%s\n' "$$" "$(whoami)" "$(date -Iseconds)" \
