@@ -19,6 +19,11 @@ cmake --build build -j 8 &&
 
 Run hardware prechecks (`npu-smi`, DCMI, or ACL initialization) inside the same allocation as the test. If the runtime requires on-device JIT compilation, identify that step explicitly.
 
+**Omit `--freq` by default**, including for benchmarks, profiling, debugging and CI.
+Only use it when the user explicitly requests a frequency. Check the allowed MHz
+values with `task-submit --list` and use the requested value only. Never carry a
+frequency over to unrelated jobs or retry a rejected request at a different clock.
+
 ## Optional weight staging
 
 **Check for resident weights on the execution host before loading or copying.**

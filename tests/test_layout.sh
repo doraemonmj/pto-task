@@ -26,7 +26,7 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 [[ "$(readlink -f "$BIN_DIR/pypto-setup")" == "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -x "$INSTALL_ROOT/app/task-submit" ]]
 [[ -f "$INSTALL_ROOT/app/monitor.py" ]]
-for module in task_staging staging_store staging_worker staging_scheduler staging submit_limits; do
+for module in task_staging staging_store staging_worker staging_scheduler staging submit_limits aic_frequency; do
     [[ -f "$INSTALL_ROOT/app/$module.py" ]]
 done
 grep -q '^MEMORY_BUDGET=auto ' "$INSTALL_ROOT/config/taskqueue.conf"
@@ -38,6 +38,8 @@ grep -q '^PREPARE_CLEANUP_GRACE=30 ' "$INSTALL_ROOT/config/taskqueue.conf"
 grep -q '^name: pto-task-operations$' "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md"
 "$BIN_DIR/task-submit" --skill > "$TEST_ROOT/full-skill"
 cmp "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md" "$TEST_ROOT/full-skill"
+grep -Fq 'Omit `--freq` by default' "$TEST_ROOT/full-skill"
+[[ -f "$INSTALL_ROOT/config/aic-frequencies.conf" ]]
 for client in task-submit pto-task; do
     "$BIN_DIR/$client" --help > "$TEST_ROOT/help"
     grep -Fq 'task-submit --skill staging' "$TEST_ROOT/help"

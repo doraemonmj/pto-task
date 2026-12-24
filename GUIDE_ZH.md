@@ -248,6 +248,30 @@ task-submit --memory 80GiB \
 - 认领前用 `--cancel`，运行中用 `--kill`，任一 ID 都作用于整次提交。
   `RELEASING` 且 `waiting_for_readers=true` 表示仍有读取者持有映射。
 
+### A5 任务调频
+
+日常任务省略 `--freq`，使用设备原有策略。只有做指定频率的实验时才加这个参数。
+
+```bash
+task-submit --list
+task-submit --device auto --freq 1500 --run './bench --device "$TASK_DEVICE"'
+```
+
+`task-submit --list` 的配置区显示 `A5 降频  │ 1500、1550 MHz（默认不调频）`。
+管理员在安装目录的 `config/aic-frequencies.conf` 中填写允许的 MHz 档位。
+例如 `1500,1550` 只允许这两档，申请 `1525` 会被拒绝。文件由 root 管理，权限 0644。
+保留空文件可关闭调频。修改无需重启，已启动的任务保持原档位，排队中的任务在拿锁后重新校验。
+
+调度器锁住分配的卡后，特权进程在每张卡上建立 ACL 上下文并通过
+`halSetDeviceInfoByBuff` 设置 AI Core 频率。所有卡设置成功后才启动程序。
+默认执行模式下，程序仍以提交用户身份运行，无需 sudo。准备阶段不调频。
+任务结束时，控制进程先恢复驱动策略、释放上下文，再由调度器解锁。
+每次提交都要单独指定档位。任务内的 `TASK_FREQ_MHZ` 表示请求值，
+空闲或温控降频时实测值可能更低。
+
+当前支持 Ascend 950DT 和 950PR，需要主机在 `/usr/local/Ascend` 下安装兼容的
+驱动和 CANN。首次启用前需同时更新客户端与守护进程。
+
 ### 占卡任务的粒度
 
 一次占卡任务尽量短，只做真正要用卡的上板步骤；编译、装依赖、生成输入、汇总结果

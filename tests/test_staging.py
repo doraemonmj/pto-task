@@ -19,6 +19,7 @@ path = pathlib.Path
 assert os.environ["PASS_THROUGH"] == key
 if sys.argv[1] == 'prepare':
     assert 'TASK_DEVICE' not in os.environ
+    assert 'TASK_FREQ_MHZ' not in os.environ
     with job.shared_buffer(4096) as (buf, desc):
         buf[:4] = b'good'
         with job.shared_buffer(4096, writable=True) as (out, result):
@@ -51,6 +52,7 @@ class StagingFixture(QueueFixture):
         (self.root / "case.py").write_text(WORKLOAD)
         self.cli = ["bash", str(REPO / "task-submit.sh")]
         self.env["TASK_DEVICE"] = "stale"
+        self.env["TASK_FREQ_MHZ"] = "stale"
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
         self.stage = self.state / "staging"
 

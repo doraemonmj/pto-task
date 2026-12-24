@@ -176,6 +176,23 @@ preserved unchanged. A non-empty exported `PTOAS_ROOT` also takes precedence
 over a conflicting `--ptoas` option, leaving both `PTOAS_ROOT` and `PATH`
 unchanged for that task.
 
+### Request an A5 AI Core frequency
+
+Omit `--freq` for normal operation. For a clock-specific experiment, check
+`task-submit --list` and choose one listed value in MHz.
+
+```bash
+task-submit --device auto --freq 1500 --run './bench --device "$TASK_DEVICE"'
+```
+
+The root daemon rechecks [the host allowlist](config/aic-frequencies.conf)
+after locking all assigned devices. It holds an ACL context on each card while
+the workload runs under the configured execution identity. The controller
+restores the driver policy before unlocking. A rejected setting prevents the
+workload from starting. `TASK_FREQ_MHZ` reports the requested level, and idle
+or thermal controls can still reduce the measured clock. This feature targets
+Ascend 950DT and 950PR with the A5 HAL and CANN under `/usr/local/Ascend`.
+
 ### Stage weights before requesting devices
 
 For jobs that must keep host weights alive across device queueing, use

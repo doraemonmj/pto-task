@@ -10,6 +10,12 @@ The administrator-owned [submit-limits.toml](submit-limits.toml) beside this
 file controls per-user submission rates and pending counts. Limits start off.
 See [the configuration guide](../GUIDE_ZH.md#提交限流) for examples.
 
+The administrator-owned [aic-frequencies.conf](aic-frequencies.conf) lists
+discrete AI Core MHz levels for `--freq`, for example `1500,1550`. Keep an
+empty file to disable the option. The CLI and daemon read changes on each
+request and device acquisition. Existing jobs keep their settings. Jobs
+without `--freq` always use the normal driver policy.
+
 It also creates `pypto-env.conf` in the same directory. That file configures
 the paths reported and exported by `pypto-setup`; like `taskqueue.conf`, it is
 host-local and preserved across updates. Users can override it with exported
