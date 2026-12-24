@@ -72,6 +72,7 @@ SUBMIT_LIMITS_FILE="$(dirname "$CONF_FILE")/submit-limits.toml"
 if [[ -f "$SCRIPT_DIR/../config/taskqueue.conf" ]]; then
     SUBMIT_LIMITS_FILE="$SCRIPT_DIR/../config/submit-limits.toml"
 fi
+FREQ_POLICY="${SUBMIT_LIMITS_FILE%/*}/aic-frequencies.conf"
 RUNNING_DIR="$STATE_DIR/running"
 DONE_DIR="$STATE_DIR/done"
 KILL_DIR="$STATE_DIR/kill"
@@ -104,6 +105,7 @@ is_staged() {
        -f "$STATE_DIR/archive/${id:5:8}/$id.parent" || -f "$STATE_DIR/archive/${id:5:8}/$id.child" ]]
 }
 LOCK_DEVICE=""
+FREQ_MHZ=""
 DEVICE_NUM=""
 RUN_MODE=false
 CLEAN_DAYS=${TASK_RETENTION_DAYS-7}
@@ -276,6 +278,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   --prepare-timeout N 主机准备上限，默认 300 秒；0 不限。进入等卡后停止计时
   --timeout N     设置排队等待超时(秒)，任务运行后不再计时；0=一直等
   --device auto   自动分配空闲 NPU 卡（需要 NPU 时必须指定）
+  --freq MHz      可选，指定本次任务的 A5 AI Core 频率档位（见 --list），省略时不调频
   --device-num N  自动分配 N 张空闲 NPU 卡（需配合 --device auto，或单独使用）
                   若每仓 task-submit.conf 配了 DEVICE_SEQ_<N>，则改为固定使用该卡号
                   序列（精确锁，等价于 --device <序列>；卡忙则排队等这几张）。
@@ -363,6 +366,12 @@ while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
                 MAX_TIME="$2"
             fi
             shift 2 ;;
+        --freq)
+            if [[ -n "$FREQ_MHZ" || ! "${2:-}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+                echo "错误: --freq 只能指定一次，参数为正整数 MHz" >&2
+                exit 1
+            fi
+            FREQ_MHZ="$2"; shift 2 ;;
         --device)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "${C_RED}错误: --device 需要参数（auto / 卡号 / 卡号列表）${C_RESET}" >&2
@@ -1512,6 +1521,13 @@ submit_task() {
 
     local device_request
     device_request="$(build_device_request)"
+    if [[ -n "$FREQ_MHZ" ]]; then
+        if [[ -z "$device_request" || "$device_request" == none ]]; then
+            echo "错误: --freq 需要申请 NPU 设备" >&2
+            exit 1
+        fi
+        command -p python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py" check "$FREQ_POLICY" "$FREQ_MHZ" || exit 1
+    fi
 
     # auto 模式下检测命令中是否已包含 npu-lock → 报错
     if is_auto_device_request || [[ -z "$LOCK_DEVICE" ]]; then
@@ -1540,6 +1556,7 @@ SUBMIT_TIME=$(date -Iseconds)
 WORK_DIR=$(pwd)
 COMMAND=$cmd
 DEVICE=$device_request
+FREQ_MHZ=$FREQ_MHZ
 DEVICE_AUTO=$(is_auto_device_request && echo 1 || echo 0)
 DEVICE_POOL=$DEVICE_POOL
 DEVICE_ALLOCATION_POOLS=$CONF_ALLOCATION_POOLS
@@ -2493,6 +2510,11 @@ show_queue_config() {
     config_row 任务并发 "最大并发：${MAX_CONCURRENT:-1}" "8 卡并发：$cap"
     show_runtime_limits
     show_submission_limits
+    if [[ -e "$FREQ_POLICY" || -L "$FREQ_POLICY" ]]; then
+        local frequencies
+        frequencies=$(command -p python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py" show "$FREQ_POLICY" 2>/dev/null) || frequencies=配置异常
+        config_row "A5 降频 " "$frequencies"
+    fi
     if [[ "${MEMORY_BUDGET:-0}" == 0 ]]; then
         config_row 父子任务 关闭
     else

@@ -450,24 +450,25 @@ if [[ "$(id -u)" -eq 0 ]]; then
         "$REPO_UPDATE_MODULE_DIR" "$CONFIG_DIR" "$LOGS_DIR" "$TMP_DIR" "$UPDATE_DIR"
 fi
 
-if [[ "$INIT_CONFIG" == true && ! -e "$SUBMIT_LIMITS_FILE" && ! -L "$SUBMIT_LIMITS_FILE" ]]; then
-    install_app_file "$SCRIPT_DIR/config/submit-limits.toml" "$SUBMIT_LIMITS_FILE" 644
-fi
-if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
-    if [[ -L "$SUBMIT_LIMITS_FILE" || ! -f "$SUBMIT_LIMITS_FILE" ||
-          "$(stat -c %u "$SUBMIT_LIMITS_FILE")" != "$(id -u)" ||
-          "$(stat -c %h "$SUBMIT_LIMITS_FILE")" != 1 ||
-          $((8#$(stat -c %a "$SUBMIT_LIMITS_FILE") & 8#022)) -ne 0 ]]; then
-        echo "error: unsafe submission policy: $SUBMIT_LIMITS_FILE" >&2
+for policy in "$SUBMIT_LIMITS_FILE" "$CONFIG_DIR/aic-frequencies.conf"; do
+    if [[ "$INIT_CONFIG" == true && ! -e "$policy" && ! -L "$policy" ]]; then
+        install_app_file "$SCRIPT_DIR/config/${policy##*/}" "$policy" 644
+    fi
+    [[ -e "$policy" || -L "$policy" ]] || continue
+    if [[ -L "$policy" || ! -f "$policy" ||
+          "$(stat -c %u "$policy")" != "$(id -u)" ||
+          "$(stat -c %h "$policy")" != 1 ||
+          $((8#$(stat -c %a "$policy") & 8#022)) -ne 0 ]]; then
+        echo "error: unsafe submission policy: $policy" >&2
         exit 1
     fi
     # Public CLI policy: repair restrictive umasks only after validating the file.
-    chmod 0644 "$SUBMIT_LIMITS_FILE"
-fi
+    chmod 0644 "$policy"
+done
 
 install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
 # Install dependencies before replacing the isolated Python entry points.
-for module in task_staging staging_store task_history staging_worker staging_scheduler staging submit_limits; do
+for module in task_staging staging_store task_history staging_worker staging_scheduler staging submit_limits aic_frequency; do
     install_app_file "$SCRIPT_DIR/$module.py" "$APP_DIR/$module.py" 644
 done
 install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755

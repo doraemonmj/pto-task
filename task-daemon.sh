@@ -127,6 +127,7 @@ parse_task_file() {
     WORK_DIR=""
     COMMAND=""
     DEVICE=""
+    FREQ_MHZ=""
     DEVICE_AUTO=0
     DEVICE_POOL=""
     DEVICE_REQUEST_RAW=""
@@ -149,6 +150,7 @@ parse_task_file() {
             WORK_DIR)    WORK_DIR="$value" ;;
             COMMAND)     COMMAND="$value" ;;
             DEVICE)      DEVICE="$value" ;;
+            FREQ_MHZ)    FREQ_MHZ="$value" ;;
             DEVICE_AUTO) DEVICE_AUTO="$value" ;;
             DEVICE_POOL) DEVICE_POOL="$value" ;;
             DEVICE_REQUEST_RAW) DEVICE_REQUEST_RAW="$value" ;;
@@ -243,7 +245,7 @@ append_lifecycle_result() {
     local task_id="$1" result="$2" key value reason
     while IFS='=' read -r key value; do
         case "$key" in
-            CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID|STAGE_CLAIM|STAGE_MAX_TIME)
+            FREQ_MHZ|CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID|STAGE_CLAIM|STAGE_MAX_TIME)
                 printf '%s=%s\n' "$key" "$value" >> "$result" ;;
         esac
     done < "$RUNNING_DIR/$task_id"
@@ -689,6 +691,14 @@ run_task() {
     fi
 
     parse_task_file "$RUNNING_DIR/$task_id"
+    # Check against the claimed inode owner and the scheduler's actual grant.
+    # Neither the request fields nor the submitted environment are trusted.
+    if [[ -n "$FREQ_MHZ" ]] &&
+       [[ ! "$FREQ_MHZ" =~ ^[1-9][0-9]{0,4}$ || -z "${3:-}" || "$SUBMIT_USER" != "${3:-}" ||
+          "$DEVICE" != "${4:-}" || ! "$DEVICE" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        write_reject "$task_id" "error: invalid --freq request, owner or device allocation"
+        return 0
+    fi
     if task_cancelled "$RUNNING_DIR/$task_id" "$task_id"; then
         write_reject "$task_id" '[taskqueue] 任务在执行前已取消' 143
         return 0
@@ -734,10 +744,13 @@ run_task() {
     log "exec: [$SUBMIT_USER] $COMMAND"
 
     # 从 .env 快照加载用户完整环境
+    # Only the controller may advertise a successfully applied frequency.
+    unset TASK_FREQ_MHZ
     local -a env_args=()
     local env_file="$RUNNING_DIR/${task_id}.env"
     if [ -f "$env_file" ]; then
         while IFS= read -r -d '' line; do
+            [[ "$line" != TASK_FREQ_MHZ=* ]] || continue
             env_args+=("$line")
         done < "$env_file"
         rm -f "$env_file"
@@ -830,7 +843,10 @@ run_task() {
                     log "warning: device telemetry preparation failed for $task_id"
                 fi ;;
         esac
-        if [[ -n "$sample_cmd" ]]; then
+        if [[ -n "$FREQ_MHZ" ]]; then
+            # The privileged wrapper takes the lock before starting the sampler.
+            exec_cmd="${sample_cmd:-$exec_cmd}"
+        elif [[ -n "$sample_cmd" ]]; then
             exec_cmd="'$SCRIPT_DIR/npu_lock.sh' $DEVICE --timeout 0 -- $sample_cmd"
         else
             exec_cmd="'$SCRIPT_DIR/npu_lock.sh' $DEVICE --timeout 0 -- bash '$task_script'"
@@ -857,7 +873,23 @@ run_task() {
     fi
 
     local start_iso; start_iso=$(date -Iseconds)
-    case "$TASK_EXECUTION_MODE" in
+    local launch_mode="$TASK_EXECUTION_MODE"
+    [[ -z "$FREQ_MHZ" ]] || launch_mode=frequency
+    case "$launch_mode" in
+        frequency)
+            # The daemon's lock and HAL process receive only trusted settings.
+            # Pass the workload separately on fd 3, leaving interactive stdin intact.
+            local cann=/usr/local/Ascend/cann driver=/usr/local/Ascend/driver/lib64 stage_role=""
+            [[ ! -f "$STAGE_DIR/children/$task_id" ]] || stage_role=device
+            setsid /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root \
+                TASKQUEUE_LOCK_STATE_DIR="$STATE_DIR" TASKQUEUE_TASK_ID="$task_id" TASK_STAGE_ROLE="$stage_role" \
+                /bin/bash "$SCRIPT_DIR/npu_lock.sh" "$DEVICE" --timeout 0 -- \
+                /usr/bin/env ASCEND_HOME_PATH="$cann" ASCEND_OPP_PATH="$cann/opp" ASCEND_AICPU_PATH="$cann" \
+                LD_LIBRARY_PATH="$cann/lib64:$cann/lib64/plugin/opskernel:$cann/lib64/plugin/nnengine:$driver:$driver/common:$driver/driver" \
+                /usr/bin/python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py" run "$CONFIG_DIR/aic-frequencies.conf" \
+                "$FREQ_MHZ" "$DEVICE" "$SUBMIT_USER" "$TASK_EXECUTION_MODE" \
+                3< <(printf '%s\0' "$exec_cmd" "${env_args[@]}") < "$stdin_src" > "$task_log" 2>&1 &
+            ;;
         HwHiAiUser)
             # 保留提交用户 UID，HwHiAiUser 只提供 NPU 访问权限。
             if [ -n "$SUBMIT_USER" ] && [ "$SUBMIT_USER" != root ] && [ "$(id -u)" -eq 0 ]; then
@@ -1023,7 +1055,7 @@ start_pending_task() {
     fi
     # The claim preserves the submitter's file ownership. Capture it before
     # rewriting DEVICE, which can replace the inode. Ignore client-supplied names.
-    local hard_cap=$MAX_TIME_HARD_CAP owner entry claimed="$RUNNING_DIR/$task_id"
+    local hard_cap=$MAX_TIME_HARD_CAP owner="" entry claimed="$RUNNING_DIR/$task_id"
     # Only the explicit deny can affect dispatch. Avoid a Python process for
     # ordinary quota-only policies. Check before rewriting the claimed file.
     if [[ -f "$SUBMIT_LIMITS_FILE" && $(<"$SUBMIT_LIMITS_FILE") =~ =[[:blank:]]*-1([[:space:]#]|$) ]]; then
@@ -1035,11 +1067,11 @@ start_pending_task() {
             return 1
         fi
     fi
-    if (( ${#USER_RUNTIME_CAPS[@]} )); then
+    if (( ${#USER_RUNTIME_CAPS[@]} )) || [[ $(<"$claimed") =~ (^|$'\n')FREQ_MHZ=[0-9] ]]; then
         if [[ -L "$claimed" ]] || ! owner=$(stat -c '%h:%U' -- "$claimed") ||
            [[ "$owner" != 1:* || "$owner" == 1:UNKNOWN ]]; then
             parse_task_file /dev/null
-            write_reject "$task_id" "error: cannot verify task owner for runtime limit"
+            write_reject "$task_id" "error: cannot verify task owner for runtime limit or --freq"
             return 1
         fi
         owner=${owner#1:}
@@ -1066,7 +1098,7 @@ start_pending_task() {
         IN_USE_SET="$IN_USE_SET$pending_dev,"
     fi
 
-    run_task "$task_id" "$hard_cap" &
+    run_task "$task_id" "$hard_cap" "$owner" "$pending_dev" &
     JOB_PIDS+=($!)
     CURRENT_JOBS=$((CURRENT_JOBS + 1))
     if [[ "$pending_device_count" -eq 8 ]]; then

@@ -41,7 +41,7 @@ def launch(store, j, mode):
         if b"=" in value:
             key, val = os.fsdecode(value).split("=", 1)
             env[key] = val
-    for key in ("TASK_DEVICE", "NPU_LOCKED_DEVICE", "ASCEND_RT_VISIBLE_DEVICES"):
+    for key in ("TASK_DEVICE", "TASK_FREQ_MHZ", "NPU_LOCKED_DEVICE", "ASCEND_RT_VISIBLE_DEVICES"):
         env.pop(key, None)
     share = folder / "share"
     share.mkdir(mode=0o700)

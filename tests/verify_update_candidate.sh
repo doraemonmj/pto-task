@@ -12,6 +12,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_DIR" \
     python3 -m unittest discover -s tests -p 'test_update_manifest.py'
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_DIR" \
     python3 -m unittest discover -s tests -p 'test_submit_limits.py'
+command -p python3 -B -m unittest discover -s tests -p 'test_aic_frequency.py'
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_DIR" \
     python3 -m unittest discover -s tests -p 'test_usage*.py'
 PYTHONDONTWRITEBYTECODE=1 \
