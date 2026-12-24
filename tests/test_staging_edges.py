@@ -282,6 +282,20 @@ class QueueEdges(StagingFixture):
         self.wait_for(lambda: "config reloaded" in (self.logs / "taskqueue.log").read_text())
         self.call(*self.args("reenabled", "--run"))
 
+    def test_reload_cleanup_grace(self):
+        self.start_daemon()
+        base = self.config.read_text()
+        log = self.logs / "taskqueue.log"
+        self.wait_for(log.exists)
+        for setting, expected in [("12", 12), ("invalid", 12), ("0", 12), (None, 30)]:
+            before = log.read_text()
+            self.config.write_text(base + (f"PREPARE_CLEANUP_GRACE={setting}\n" if setting else ""))
+            self.daemon.send_signal(signal.SIGHUP)
+            self.wait_for(lambda: "config reloaded:" in log.read_text()[len(before) :])
+            update = log.read_text()[len(before) :]
+            self.assertIn(f"prepare_cleanup_grace={expected}", update)
+            self.assertIn("kill_grace=1 ", update)
+
     def test_auto_at_startup_and_after_hot_reload(self):
         self.config.write_text(self.config.read_text().replace("MEMORY_BUDGET=16KiB", "MEMORY_BUDGET=auto"))
         self.start_daemon()

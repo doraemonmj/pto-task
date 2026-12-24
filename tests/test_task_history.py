@@ -98,6 +98,52 @@ class TaskHistory(QueueFixture):
         self.cli("--days", "7", "--clean")
         self.assertFalse(self.archive.exists())
 
+    def test_done_parent_shares_columns_and_keeps_child_details_in_status(self):
+        stage = self.state / "staging"
+        child = self.child + "12345678901234567890123456"
+        self.job(child, 0)
+        self.create(stage / "children" / child, self.task, 0)
+        self.job(self.task + "1", 0, 17)
+        command = "bash /data/" + "deep/" * 30 + "final/job.sh --batch 3"
+        parent = dict(
+            id=self.task, child=child, user="alice", phase="DONE", code=0,
+            command=command, prepare="prepare", child_exit=0,
+            device_start="2026-12-24T09:56:58+08:00",
+            device_finish="2026-12-24T09:58:01+08:00",
+        )
+        self.create(stage / "history" / self.task, json.dumps(parent), 0)
+        done = self.cli("--list").split("=== Done (recent 20) ===")[1]
+        self.assertNotIn(child, done)
+        self.assertNotIn("exit=0", done)
+        self.assertEqual(len(done.strip().splitlines()), 2)
+        row = next(line for line in done.splitlines() if line.startswith("  " + self.task + " "))
+        self.assertRegex(row, r"\d+s\s+1m3s\s+ok\s+\[user=alice\] \[父任务\] bash /data/")
+        self.assertEqual(len(row.split("[父任务] ")[1]), 80)
+        self.assertIn("...", row)
+        self.assertTrue(row.endswith("final/job.sh --batch 3"))
+        self.assertRegex(done, r"1m0s\s+exit=17\s+\[user=")
+        status = self.cli("--status", self.task)
+        self.assertIn(child, status)
+        self.assertIn(command, status)
+
+    def test_done_parent_shows_cleanup_and_preparation_failures(self):
+        parent = dict(
+            id=self.task,
+            child=self.child,
+            user="alice",
+            command="run",
+            code=1,
+            child_exit=0,
+            reason="prepare_cleanup_failed",
+        )
+        path = self.create(self.state / "staging/history" / self.task, json.dumps(parent), 0)
+        output = self.cli("--list")
+        self.assertIn("[父任务] [prepare_cleanup_failed] run", output)
+        self.assertRegex(output, r"\d+s {8}—  exit=1\s+\[user=alice\]")
+        parent.update(child="", code=124, reason="memory_timeout")
+        path.write_text(json.dumps(parent))
+        self.assertRegex(self.cli("--list"), r"—\s+exit=124\s+\[user=alice\] \[父任务\] \[memory_timeout\]")
+
     def test_staged_across_dates(self):
         stage = self.state / "staging"
         child, log = self.job(self.child, 9, 7)

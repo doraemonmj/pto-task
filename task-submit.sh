@@ -1921,7 +1921,7 @@ cancel_task() {
 
 # 按命令子串查找任务，只输出 task-id，一行一个（供脚本/CI 使用）
 #
-# 存在的理由：--list 是给人看的，命令列被截断到 77 字符（见 list_tasks），
+# 存在的理由：--list 是给人看的，过长的命令会被截短（见 list_tasks），
 # 拿它当机器接口解析必然出错 —— CI 的 kill-orphaned-tasks 就 grep 了完整的
 # workspace 路径，而该路径的尾段恰好在截断点之后，导致 guard 长期静默失效。
 # 这里匹配的是任务文件里的完整 COMMAND，不截断。
@@ -2626,24 +2626,29 @@ list_tasks() {
     done_files=$(stage_cli recent) || return 1
     echo "${C_BOLD}=== Done (recent 20) ===${C_RESET}"
     if [[ -n "$done_files" ]]; then
+        local tid submit_user exit_code start_time finish_time reason cmd tag
         while IFS= read -r f; do
-            [[ "$f" == "stage "* || -f "$f" ]] || continue
-            has_any=true
-            local tid
-            if [[ "$f" == "stage "* ]]; then
-                echo "${f#stage }"
+            tag=""
+            if [[ "$f" == stage$'\t'* ]]; then
+                IFS=$'\t' read -r _ tid submit_user exit_code start_time finish_time reason cmd <<< "$f"
+                f="$STAGE_DIR/history/$tid"
+                tag="[父任务] "
+                [[ "$reason" == "-" ]] || tag+="[$reason] "
+                [[ "$start_time" != "-" && "$finish_time" != "-" ]] || start_time=""
+            elif [[ -f "$f" ]]; then
+                tid=$(basename "$f")
+                submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" | cut -d= -f2-)
+                exit_code=$(grep "^EXIT_CODE=" "$f" | cut -d= -f2-)
+                cmd=$(grep "^COMMAND=" "$f" | cut -d= -f2-)
+                start_time=$(grep "^START_TIME=" "$f" | cut -d= -f2-)
+                finish_time=$(grep "^FINISH_TIME=" "$f" | cut -d= -f2-)
+            else
                 continue
             fi
-            tid=$(basename "$f")
-            local submit_user exit_code
-            submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" | cut -d= -f2-)
-            exit_code=$(grep "^EXIT_CODE=" "$f" | cut -d= -f2-)
-            local cmd
-            cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
-            local start_time finish_time
-            start_time=$(grep "^START_TIME=" "$f" | cut -d= -f2-)
-            finish_time=$(grep "^FINISH_TIME=" "$f" | cut -d= -f2-)
-            local duration="—"
+            has_any=true
+            cmd=$(strip_npu_lock "$cmd")
+            # printf measures the em dash in bytes. Pad it to seven display columns.
+            local duration="      —"
             if [[ -n "$start_time" && -n "$finish_time" ]]; then
                 local t0 t1
                 t0=$(date -d "$start_time" +%s 2>/dev/null)
@@ -2661,14 +2666,20 @@ list_tasks() {
             fi
             local age
             age=$(format_age "$f")
-            [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
+            if (( ${#cmd} > 80 )); then
+                if [[ -n "$tag" ]]; then
+                    cmd="${cmd:0:38}...${cmd: -39}"
+                else
+                    cmd="${cmd:0:77}..."
+                fi
+            fi
             local status_color="$C_GREEN"
             local status_text="ok"
             if [[ "$exit_code" != "0" ]]; then
                 status_color="$C_RED"
                 status_text="exit=$exit_code"
             fi
-            printf "  %-38s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$cmd"
+            printf "  %-38s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s%s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$tag" "$cmd"
         done <<< "$done_files"
         echo ""
     fi

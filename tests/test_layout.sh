@@ -31,6 +31,7 @@ for module in task_staging staging_store staging_worker staging_scheduler stagin
 done
 grep -q '^MEMORY_BUDGET=auto ' "$INSTALL_ROOT/config/taskqueue.conf"
 grep -q '^MAX_STAGING_CONCURRENT=2 ' "$INSTALL_ROOT/config/taskqueue.conf"
+grep -q '^PREPARE_CLEANUP_GRACE=30 ' "$INSTALL_ROOT/config/taskqueue.conf"
 [[ -x "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -f "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md" ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/skills/pto-task-operations/SKILL.md")" == 644 ]]

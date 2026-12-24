@@ -314,6 +314,31 @@ class StagingTests(StagingFixture):
                     self.assertFalse((self.stage / "jobs" / finished).exists())
                     self.assertFalse((self.stage / "active" / finished).exists())
 
+    def test_slow_parent_cleanup_holds_memory_but_releases_device(self):
+        # Keep the snapshot open beyond this fixture's one-second KILL_GRACE.
+        workload = WORKLOAD.replace(
+            "            path('released-'+key)",
+            """            path('cleaning').touch()
+            deadline = time.monotonic() + 20
+            while not path('finish-cleanup').exists():
+                assert time.monotonic() < deadline
+                time.sleep(.05)
+            path('released-'+key)""",
+        )
+        (self.root / "case.py").write_text(workload)
+        self.start_daemon(PREPARE_CLEANUP_GRACE="1")
+        job = self.call(*self.args("slow", "--memory", "16KiB"))
+        self.wait_for(lambda: (self.root / "cleaning").exists())
+        time.sleep(2)
+        self.call("--device", "0", "--run", "touch reused")
+        self.assertTrue((self.root / "reused").exists())
+        self.assertEqual(self.state_of(job)["phase"], "RELEASING")
+        self.assertRegex(self.call("--list"), r"已预约：16 KiB +剩余额度：0 B")
+        (self.root / "finish-cleanup").touch()
+        result = self.wait_phase(job, "DONE")
+        self.assertEqual((result["child_exit"], result["prepare_exit"], result["code"]), (0, 0, 0))
+        self.assertRegex(self.call("--list"), r"已预约：0 B +剩余额度：16 KiB")
+
     def test_extra_consumer_delays_quota_but_not_card(self):
         self.start_daemon()
         (self.root / "hold-reader").touch()
@@ -571,7 +596,11 @@ with job.attach(job.manifest()['buffers']['input']) as weights:
         self.assertEqual(result["code"], 0, result)
         self.assertEqual(result["child"], child)
         self.assertIn(job, self.call("--status", child))
-        self.assertEqual(self.call("--list").count(child), 1)
+        self.assertIn(child, self.call("--status", job))
+        done = self.call("--list").split("=== Done (recent 20) ===")[1]
+        self.assertEqual(done.count(job), 1)
+        self.assertNotIn(child, done)
+        self.assertEqual(done.count("[父任务]"), 1)
 
     def test_missing_child_environment_is_rejected(self):
         (self.root / "pause-env").touch()

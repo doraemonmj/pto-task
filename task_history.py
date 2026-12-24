@@ -55,9 +55,20 @@ def recent(store):
         else:
             try:
                 j = json.loads(read(path))
+                if j["id"] != path.name or not isinstance(j["command"], str):
+                    raise ValueError("invalid parent record")
+                # Keep the command last. The CLI formats both kinds of Done
+                # rows together and --status retains the full child details.
                 print(
-                    f"stage {j['id']} [user={j['user']}] child={j['child'] or '-'} "
-                    f"exit={j['code']} {j.get('reason', '')} {j['command']}"
+                    "stage",
+                    path.name,
+                    j["user"],
+                    j["code"],
+                    j.get("device_start") or "-",
+                    j.get("device_finish") or "-",
+                    j.get("reason") or "-",
+                    " ".join(j["command"].splitlines()),
+                    sep="\t",
                 )
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 print(f"skip {path.name}: {exc}", file=sys.stderr)

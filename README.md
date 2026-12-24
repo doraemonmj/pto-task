@@ -203,6 +203,7 @@ credentials in it. The software does not store or print credentials.
 | `MAX_TIME_HARD_CAP` | `0` | Server maximum task duration; `0` means unlimited |
 | `MAX_TIME_HARD_CAP_BY_USER` | empty | Per-owner caps in seconds, e.g. `"alice=3600,bob=0"`. Listed publicly by `--list`; reload with SIGHUP for subsequent starts. |
 | `KILL_GRACE` | `5` | Seconds from SIGTERM to SIGKILL |
+| `PREPARE_CLEANUP_GRACE` | `30` | Seconds for the CPU parent to exit after a successful device job and the last reader release. The device is already free. Memory stays reserved until cleanup finishes. Set a positive integer and reload with SIGHUP. Cancellation and failures keep their existing deadlines. |
 | `PTOAS_BASE` | `/usr/local/ptoas` | Default root containing installed PTOAS versions; submitter environment takes precedence |
 | `TASK_EXECUTION_MODE` | `HwHiAiUser` | Task identity: submitter with NPU group, or `root` |
 | `AVAILABLE_DEVICES` | empty | Comma-separated automatic device pool; empty detects devices |

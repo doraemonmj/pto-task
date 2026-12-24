@@ -31,6 +31,7 @@ if [[ -L "$CONFIG_DIR" || -L "$CONF_FILE" ||
 fi
 unset MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET MAX_STAGING_CONCURRENT
 MEMORY_BUDGET=auto
+PREPARE_CLEANUP_GRACE=30
 source "$CONF_FILE"
 STATE_DIR="${STATE_DIR:-${BASE_DIR:-}}"
 if [[ -z "$STATE_DIR" ]]; then
@@ -91,6 +92,13 @@ valid_memory_budget() {
     [[ "$1" =~ ^(auto|0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ]]
 }
 MAX_STAGING_CONCURRENT=${MAX_STAGING_CONCURRENT:-2}
+valid_cleanup_grace() {
+    [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]]
+}
+if ! valid_cleanup_grace "$PREPARE_CLEANUP_GRACE"; then
+    echo "error: PREPARE_CLEANUP_GRACE must be a positive integer up to 999999999 seconds" >&2
+    exit 1
+fi
 if ! valid_memory_budget "$MEMORY_BUDGET" || [[ ! "$MAX_STAGING_CONCURRENT" =~ ^[0-9]+$ ]]; then
     echo "error: invalid MEMORY_BUDGET or MAX_STAGING_CONCURRENT" >&2
     exit 1
@@ -107,7 +115,8 @@ stage_tick() {
     [[ -e "$MAINT_FILE" || "${1:-}" == paused ]] && flags+=(--paused)
     stage_daemon tick --budget "$MEMORY_BUDGET" --slots "$MAX_STAGING_CONCURRENT" \
         --submit-limits "$SUBMIT_LIMITS_FILE" \
-        --mode "$TASK_EXECUTION_MODE" --grace "$KILL_GRACE" "${flags[@]}" 2>>"$LOG_FILE"
+        --mode "$TASK_EXECUTION_MODE" --grace "$KILL_GRACE" \
+        --cleanup-grace "$PREPARE_CLEANUP_GRACE" "${flags[@]}" 2>>"$LOG_FILE"
 }
 IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
 
@@ -425,7 +434,7 @@ load_runtime_devices() {
 # SIGHUP 热加载不会改变 BASE_DIR；目录迁移仍需要停服。
 reload_runtime_config() {
     local old_state="$STATE_DIR"
-    local new_max new_cap new_user_caps new_grace new_priority new_budget new_slots
+    local new_max new_cap new_user_caps new_grace new_cleanup_grace new_priority new_budget new_slots
 
     # 配置由 root 管理。只在信号路径读取明确支持热更新的键，不执行 shell。
     read_hot_key() {
@@ -449,6 +458,11 @@ reload_runtime_config() {
     fi
     new_cap=$(read_hot_key MAX_TIME_HARD_CAP)
     new_grace=$(read_hot_key KILL_GRACE)
+    if new_cleanup_grace=$(read_hot_key PREPARE_CLEANUP_GRACE 30) && valid_cleanup_grace "$new_cleanup_grace"; then
+        PREPARE_CLEANUP_GRACE="$new_cleanup_grace"
+    else
+        log "invalid PREPARE_CLEANUP_GRACE or unreadable config; keeping previous cleanup grace"
+    fi
     new_priority=$(read_hot_key PRIORITY_AGING_SECONDS)
     if new_budget=$(read_hot_key MEMORY_BUDGET auto) && valid_memory_budget "${new_budget:-0}"; then
         MEMORY_BUDGET=${new_budget:-0}
@@ -475,7 +489,7 @@ reload_runtime_config() {
     done
     STATE_DIR="$old_state"
     load_runtime_devices
-    log "config reloaded: max_concurrent=$MAX_CONCURRENT hard_cap=$MAX_TIME_HARD_CAP kill_grace=$KILL_GRACE priority_aging=$PRIORITY_AGING_SECONDS"
+    log "config reloaded: max_concurrent=$MAX_CONCURRENT hard_cap=$MAX_TIME_HARD_CAP kill_grace=$KILL_GRACE priority_aging=$PRIORITY_AGING_SECONDS prepare_cleanup_grace=$PREPARE_CLEANUP_GRACE"
 }
 
 # 列出某 session 内仍存活的所有进程。任务经 setsid 启动，SID==TASK_PID，

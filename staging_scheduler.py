@@ -156,7 +156,7 @@ def child_result(store, j):
     return True
 
 
-def release(store, j, grace):
+def release(store, j, grace, cleanup_grace):
     folder = store.directory(j["id"])
     if j["phase"] != "RELEASING":
         store.transition(j, "RELEASING")
@@ -173,7 +173,14 @@ def release(store, j, grace):
         j["released"] = clock()
         store.save(j)
     age = clock() - j["released"]
-    if not worker.workers_stopped(j, folder, age, grace):
+    # A successful producer may still be closing large snapshots after the
+    # device is free. A kill request during cleanup keeps the old deadline.
+    normal = (
+        j.get("child_exit") == 0
+        and "reason" not in j
+        and not (store.kills / ("stage_" + j["id"])).exists()
+    )
+    if not worker.workers_stopped(j, folder, age, grace, cleanup_grace if normal else None):
         return
     if "pid" in j and "prepare_exit" not in j:
         code = worker.prepare_exit(store, j)
@@ -244,13 +251,13 @@ def admit(store, j, budget, mode, can_launch):
         worker.launch(store, j, mode)
 
 
-def advance(store, j, *, budget, mode, grace, can_launch):
+def advance(store, j, *, budget, mode, grace, cleanup_grace, can_launch):
     job = j["id"]
     if j["phase"] == "DONE":
         store.finish(j)
         return
     if j["phase"] == "RELEASING":
-        release(store, j, grace)
+        release(store, j, grace, cleanup_grace)
         return
     # The daemon may have stopped between persisting the assigned child ID
     # and writing its reverse lookup. Repair it before any device publication.
@@ -268,10 +275,10 @@ def advance(store, j, *, budget, mode, grace, can_launch):
         check_cancel(store, j)
         monitor_child(store, j)
     if child_result(store, j):
-        release(store, j, grace)
+        release(store, j, grace, cleanup_grace)
 
 
-def tick(store, *, budget, slots, mode, grace, paused=False, submit_limits=None):
+def tick(store, *, budget, slots, mode, grace, cleanup_grace=None, paused=False, submit_limits=None):
     jobs, unreadable = store.reconcile()
     policy = None
     if submit_limits is not None and submit_limits.exists():
@@ -298,7 +305,10 @@ def tick(store, *, budget, slots, mode, grace, paused=False, submit_limits=None)
                 and j["reserved"] <= budget - used
                 and (slots == 0 or preparing < slots)
             )
-            advance(store, j, budget=budget, mode=mode, grace=grace, can_launch=can_launch)
+            advance(
+                store, j, budget=budget, mode=mode, grace=grace,
+                cleanup_grace=cleanup_grace, can_launch=can_launch,
+            )
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError) as exc:
             print(f"stage failure {j['id']}: {exc}", file=sys.stderr)
             fail(store, j, "stage_error")
