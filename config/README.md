@@ -15,6 +15,11 @@ discrete AI Core MHz levels for `--freq`, for example `1500,1550`. Keep an
 empty file to disable the option. The CLI and daemon read changes on each
 request and device acquisition. Existing jobs keep their settings. Jobs
 without `--freq` always use the normal driver policy.
+Optionally add a single `users=alice,bob` line to restrict frequency selection.
+Omit the line to allow every account, or leave `users=` empty to allow none.
+The CLI uses the calling UID and the daemon checks the claimed task owner.
+The restriction applies only to explicit requests. Any pending restore is
+handled under the next allocation even if the policy has since been disabled.
 
 It also creates `pypto-env.conf` in the same directory. That file configures
 the paths reported and exported by `pypto-setup`; like `taskqueue.conf`, it is

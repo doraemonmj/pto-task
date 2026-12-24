@@ -728,11 +728,14 @@ run_task() {
     parse_task_file "$RUNNING_DIR/$task_id"
     # Check against the claimed inode owner and the scheduler's actual grant.
     # Neither the request fields nor the submitted environment are trusted.
-    if [[ -n "$FREQ_MHZ" ]] &&
-       [[ ! "$FREQ_MHZ" =~ ^[1-9][0-9]{0,4}$ || -z "${3:-}" || "$SUBMIT_USER" != "${3:-}" ||
-          "$DEVICE" != "${4:-}" || ! "$DEVICE" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-        write_reject "$task_id" "error: invalid --freq request, owner or device allocation"
-        return 0
+    local launch_mode="$TASK_EXECUTION_MODE"
+    if [[ -n "$FREQ_MHZ" || "${5:-}" == recover ]]; then
+        if [[ ! "$FREQ_MHZ" =~ ^([1-9][0-9]{0,4})?$ || -z "${3:-}" || "$SUBMIT_USER" != "${3:-}" ||
+              "$DEVICE" != "${4:-}" || ! "$DEVICE" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            write_reject "$task_id" "error: invalid --freq request, owner or device allocation"
+            return 0
+        fi
+        launch_mode=frequency
     fi
     if task_cancelled "$RUNNING_DIR/$task_id" "$task_id"; then
         write_reject "$task_id" '[taskqueue] 任务在执行前已取消' 143
@@ -878,7 +881,7 @@ run_task() {
                     log "warning: device telemetry preparation failed for $task_id"
                 fi ;;
         esac
-        if [[ -n "$FREQ_MHZ" ]]; then
+        if [[ "$launch_mode" == frequency ]]; then
             # The privileged wrapper takes the lock before starting the sampler.
             exec_cmd="${sample_cmd:-$exec_cmd}"
         elif [[ -n "$sample_cmd" ]]; then
@@ -908,8 +911,6 @@ run_task() {
     fi
 
     local start_iso; start_iso=$(date -Iseconds)
-    local launch_mode="$TASK_EXECUTION_MODE"
-    [[ -z "$FREQ_MHZ" ]] || launch_mode=frequency
     case "$launch_mode" in
         frequency)
             # The daemon's lock and HAL process receive only trusted settings.
@@ -1102,7 +1103,20 @@ start_pending_task() {
             return 1
         fi
     fi
-    if (( ${#USER_RUNTIME_CAPS[@]} )) || [[ $(<"$claimed") =~ (^|$'\n')FREQ_MHZ=[0-9] ]]; then
+    # Recovery is lazy. Never touch a device at daemon startup or outside
+    # an allocation. The helper rechecks the markers once it holds the locks.
+    local recovery="" dev
+    local -a assigned_ids=()
+    IFS=, read -ra assigned_ids <<< "$pending_dev"
+    for dev in "${assigned_ids[@]}"; do
+        if [[ "$dev" =~ ^[0-9]+$ ]] &&
+           [[ -e "$STATE_DIR/locks/aic-frequency/.aic-restore-$dev" ||
+              -L "$STATE_DIR/locks/aic-frequency/.aic-restore-$dev" ]]; then
+            recovery=recover
+            break
+        fi
+    done
+    if (( ${#USER_RUNTIME_CAPS[@]} )) || [[ -n "$recovery" || $(<"$claimed") =~ (^|$'\n')FREQ_MHZ=[0-9] ]]; then
         if [[ -L "$claimed" ]] || ! owner=$(stat -c '%h:%U' -- "$claimed") ||
            [[ "$owner" != 1:* || "$owner" == 1:UNKNOWN ]]; then
             parse_task_file /dev/null
@@ -1133,7 +1147,7 @@ start_pending_task() {
         IN_USE_SET="$IN_USE_SET$pending_dev,"
     fi
 
-    run_task "$task_id" "$hard_cap" "$owner" "$pending_dev" &
+    run_task "$task_id" "$hard_cap" "$owner" "$pending_dev" "$recovery" &
     JOB_PIDS+=($!)
     CURRENT_JOBS=$((CURRENT_JOBS + 1))
     if [[ "$pending_device_count" -eq 8 ]]; then

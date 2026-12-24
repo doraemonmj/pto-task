@@ -193,6 +193,12 @@ workload from starting. `TASK_FREQ_MHZ` reports the requested level, and idle
 or thermal controls can still reduce the measured clock. This feature targets
 Ascend 950DT and 950PR with the A5 HAL and CANN under `/usr/local/Ascend`.
 
+An optional `users=alice,bob` line limits clock requests to those accounts.
+Omitting it preserves access for all users. An empty `users=` denies everyone.
+The controller restores all allocated clocks before releasing ACL contexts.
+If a restore is interrupted, the next task using that device must restore the
+default policy under its lock before starting, even when it omits `--freq`.
+
 ### Stage weights before requesting devices
 
 For jobs that must keep host weights alive across device queueing, use
