@@ -141,12 +141,13 @@ def release_readers(folder):
         return True
 
 
-def workers_stopped(j, folder, age, grace):
+def workers_stopped(j, folder, age, grace, cleanup_grace=None):
     if alive(j):
         abort = "reason" in j and not (folder / "share/manifest.json").exists()
-        if age >= max(1, grace) or abort:
+        term_after = grace if cleanup_grace is None else cleanup_grace
+        if age >= max(1, term_after) or abort:
             try:
-                os.killpg(j["pid"], signal.SIGKILL if age >= grace * 2 else signal.SIGTERM)
+                os.killpg(j["pid"], signal.SIGKILL if age >= term_after + grace else signal.SIGTERM)
             except ProcessLookupError:
                 pass
         return False

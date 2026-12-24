@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import io
 import os
+import signal
 from pathlib import Path
 import tempfile
 import unittest
@@ -95,6 +96,37 @@ class StateTests(unittest.TestCase):
             self.assertFalse((self.root / "release").exists())
         self.assertTrue(worker.release_readers(self.root))
         self.assertTrue((self.root / "release").exists())
+
+    def test_cleanup_grace_only_extends_successful_device_jobs(self):
+        (self.store.directory(PARENT) / "share").mkdir(parents=True)
+        (self.store.directory(PARENT) / "share/manifest.json").touch()
+        self.job.update(phase="RELEASING", pid=1234, released=100, child_exit=0)
+        with (
+            mock.patch.object(worker, "alive", return_value=True),
+            mock.patch.object(worker.os, "killpg") as kill,
+            mock.patch.object(scheduler, "clock") as now,
+        ):
+            def check(age, expected):
+                now.return_value = 100 + age
+                kill.reset_mock()
+                scheduler.release(self.store, self.job, grace=5, cleanup_grace=30)
+                if expected is None:
+                    kill.assert_not_called()
+                else:
+                    kill.assert_called_once_with(1234, expected)
+
+            check(29.9, None)
+            check(30, signal.SIGTERM)
+            check(35, signal.SIGKILL)
+            self.job.update(child_exit=7, reason="device_failed")
+            check(4.9, None)
+            check(5, signal.SIGTERM)
+            check(10, signal.SIGKILL)
+            self.job.update(child_exit=0, reason="user_cancel")
+            check(5, signal.SIGTERM)
+            del self.job["reason"]
+            marker(self.store.kills / ("stage_" + PARENT), "user_cancel")
+            check(5, signal.SIGTERM)
 
     def test_cancel_during_validation_never_publishes(self):
         store = self.store
