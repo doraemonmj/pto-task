@@ -29,7 +29,7 @@ if [[ -L "$CONFIG_DIR" || -L "$CONF_FILE" ||
     echo "error: $CONF_FILE and its parent must be root-owned, non-symlink, and not group/world-writable" >&2
     exit 1
 fi
-unset MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET MAX_STAGING_CONCURRENT
+unset MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET MAX_STAGING_CONCURRENT STAGING_LOOKAHEAD
 MEMORY_BUDGET=auto
 PREPARE_CLEANUP_GRACE=30
 source "$CONF_FILE"
@@ -92,6 +92,15 @@ valid_memory_budget() {
     [[ "$1" =~ ^(auto|0|[1-9][0-9]{0,18}([kKmMgGtT])?([iI]?[bB])?)$ ]]
 }
 MAX_STAGING_CONCURRENT=${MAX_STAGING_CONCURRENT:-2}
+DEFAULT_STAGING_LOOKAHEAD=3
+STAGING_LOOKAHEAD=${STAGING_LOOKAHEAD:-$DEFAULT_STAGING_LOOKAHEAD}
+valid_lookahead() {
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]]
+}
+if ! valid_lookahead "$STAGING_LOOKAHEAD"; then
+    echo "error: STAGING_LOOKAHEAD must be a nonnegative integer up to 999999999" >&2
+    exit 1
+fi
 valid_cleanup_grace() {
     [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]]
 }
@@ -108,15 +117,36 @@ stage_daemon() {
     command -p python3 -I -B "$SCRIPT_DIR/staging.py" "$STATE_DIR" "$LOGS_DIR" "$@"
 }
 
+stage_preload_order() {
+    # Run in a subshell. Never put a preparation request in the dispatch list.
+    local file name
+    scheduler_order_pending_tasks log preload || return 1
+    for file in "${SCHEDULER_ORDERED_TASKS[@]}"; do
+        name=${file##*/}
+        [[ "$name" =~ ^(stage_)?task_[0-9]{8}_[0-9]{6}_[0-9]+$ ]] || continue
+        printf '%s\n' "$name"
+    done
+}
+
 stage_tick() {
     if ! compgen -G "$PENDING_DIR/stage_task_*" >/dev/null &&
        ! compgen -G "$STAGE_DIR/active/task_*" >/dev/null; then return 0; fi
     local -a flags=()
-    [[ -e "$MAINT_FILE" || "${1:-}" == paused ]] && flags+=(--paused)
+    local order=""
+    if [[ -e "$MAINT_FILE" || "${1:-}" == paused ]]; then
+        flags+=(--paused)
+    elif [[ "$STAGING_LOOKAHEAD" != 0 ]]; then
+        if order=$(stage_preload_order); then
+            flags+=(--lookahead "$STAGING_LOOKAHEAD")
+        else
+            # A missing queue record must not stall releases and cancellations.
+            flags+=(--paused)
+        fi
+    fi
     stage_daemon tick --budget "$MEMORY_BUDGET" --slots "$MAX_STAGING_CONCURRENT" \
         --submit-limits "$SUBMIT_LIMITS_FILE" \
         --mode "$TASK_EXECUTION_MODE" --grace "$KILL_GRACE" \
-        --cleanup-grace "$PREPARE_CLEANUP_GRACE" "${flags[@]}" 2>>"$LOG_FILE"
+        --cleanup-grace "$PREPARE_CLEANUP_GRACE" "${flags[@]}" <<<"$order" 2>>"$LOG_FILE"
 }
 IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
 
@@ -436,7 +466,7 @@ load_runtime_devices() {
 # SIGHUP 热加载不会改变 BASE_DIR；目录迁移仍需要停服。
 reload_runtime_config() {
     local old_state="$STATE_DIR"
-    local new_max new_cap new_user_caps new_grace new_cleanup_grace new_priority new_budget new_slots
+    local new_max new_cap new_user_caps new_grace new_cleanup_grace new_priority new_budget new_slots new_lookahead
 
     # 配置由 root 管理。只在信号路径读取明确支持热更新的键，不执行 shell。
     read_hot_key() {
@@ -473,6 +503,11 @@ reload_runtime_config() {
     fi
     new_slots=$(read_hot_key MAX_STAGING_CONCURRENT)
     [[ "$new_slots" =~ ^[0-9]+$ ]] && MAX_STAGING_CONCURRENT="$new_slots"
+    if new_lookahead=$(read_hot_key STAGING_LOOKAHEAD "$DEFAULT_STAGING_LOOKAHEAD") && valid_lookahead "$new_lookahead"; then
+        STAGING_LOOKAHEAD=$new_lookahead
+    else
+        log "invalid STAGING_LOOKAHEAD or unreadable config; keeping previous lookahead"
+    fi
 
     [[ "$new_max" =~ ^[1-9][0-9]*$ ]] && MAX_CONCURRENT="$new_max"
     [[ "$new_cap" =~ ^[0-9]+$ ]] && MAX_TIME_HARD_CAP="$new_cap"

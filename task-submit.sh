@@ -274,7 +274,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
                   也别和 --device 混写（后写的生效）
   --prepare CMD   先在主机准备数据，通知就绪后再排设备；需要 --memory 和设备请求
   --memory SIZE   本次主机内存峰值预约，例如 80GiB；父子任务默认启用，MEMORY_BUDGET=0 可关闭
-  --memory-timeout N  等配额上限，默认 600 秒；0 不限
+  --memory-timeout N  等预加载顺序、内存配额及准备名额的总上限，默认 600 秒；0 不限
   --prepare-timeout N 主机准备上限，默认 300 秒；0 不限。进入等卡后停止计时
   --timeout N     设置排队等待超时(秒)，任务运行后不再计时；0=一直等
   --device auto   自动分配空闲 NPU 卡（需要 NPU 时必须指定）
