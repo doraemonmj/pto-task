@@ -26,10 +26,17 @@ class Limits:
     enabled: bool = False
     max_submits_per_minute: int = 3
     max_pending: int = 6
+    include_running: bool = True
 
     @property
     def denied(self):
         return self.enabled and -1 in (self.max_submits_per_minute, self.max_pending)
+
+    @property
+    def task_limit(self):
+        label = "排队+运行上限" if self.include_running else "排队上限"
+        value = f"{self.max_pending} 个" if self.max_pending else "不限"
+        return f"{label}：{value}"
 
     def describe(self):
         if not self.enabled:
@@ -38,8 +45,7 @@ class Limits:
             return "禁止提交"
         rate = self.max_submits_per_minute
         frequency = f"{rate} 次/分钟" if rate else "提交频率不限"
-        pending = f"最多排队 {self.max_pending} 个" if self.max_pending else "排队数量不限"
-        return f"{frequency}，{pending}"
+        return f"{frequency}，{self.task_limit}"
 
 
 def load_policy(path):
@@ -62,7 +68,7 @@ def load_policy(path):
         key, _, value = map(str.strip, line.partition("="))
         if fields is None or key in fields:
             raise ValueError(invalid)
-        if key == "enabled" and value in ("true", "false"):
+        if key in ("enabled", "include_running") and value in ("true", "false"):
             fields[key] = value == "true"
         elif (key in ("max_pending", "max_submits_per_minute")
               and re.fullmatch(r"-1|0|[1-9][0-9]{0,18}", value) and int(value) < 2**63):
@@ -78,8 +84,7 @@ def show_policy(base, users):
         print("默认禁止提交")
     elif base.enabled:
         rate = f"{base.max_submits_per_minute} 次/分钟" if base.max_submits_per_minute else "不限"
-        pending = f"{base.max_pending} 个" if base.max_pending else "不限"
-        print(f"开启\t提交频率：{rate}\t排队上限：{pending}")
+        print(f"开启\t提交频率：{rate}\t{base.task_limit}")
     else:
         print("关闭")
     if users:
@@ -97,20 +102,36 @@ def check_access(uid, base, users):
     return limits
 
 
-def count_pending(pending, uid):
-    count = 0
-    store = StageStore(pending.parent)
-    with os.scandir(pending) as files:
+def owned_records(directory, uid):
+    with os.scandir(directory) as files:
         for entry in files:
-            if not store.counts_pending(entry.name):
+            if not TASK_ID.fullmatch(entry.name.removeprefix("stage_")):
                 continue
             try:
                 info = entry.stat(follow_symlinks=False)
             except FileNotFoundError:  # claimed or cancelled during the scan
                 continue
             if info.st_uid == uid and stat.S_ISREG(info.st_mode):
-                count += 1
-    return count
+                yield entry.name
+
+
+def count_submissions(state, uid, include_running):
+    store = StageStore(state)
+    # Claims rename pending -> running. Scan in that order and deduplicate
+    # by submission ID if the same job is visible in both passes.
+    jobs = {
+        name.removeprefix("stage_")
+        for name in owned_records(store.pending, uid)
+        if store.counts_pending(name)
+    }
+    if include_running:
+        for task in owned_records(store.running, uid):
+            # Completion is published just before the supervisor removes running/.
+            if not TASK_ID.fullmatch(task) or (store.done / task).exists():
+                continue
+            # Live children have a reverse link. Ordinary jobs need no history lookup.
+            jobs.add(store.parent_of(task) if (store.children / task).exists() else task)
+    return len(jobs)
 
 
 def reserve_submission(directory, rate, now):
@@ -173,7 +194,9 @@ def admit(state, task_id, base, users, queue_id=None):
 
     # The next client must see both the reservation and the published task.
     with user_lock(state, uid) as directory:
-        if cap and count_pending(state / "pending", uid) >= cap:
+        if cap and count_submissions(state, uid, limits.include_running) >= cap:
+            if limits.include_running:
+                raise LimitExceeded(f"排队和运行任务总数已达上限（{cap} 个），请等待任务结束或取消排队任务")
             raise LimitExceeded(f"排队数量已达上限（{cap} 个），请等待任务开始运行或取消排队任务")
         marker = reserve_submission(directory, rate, time.monotonic_ns()) if rate else None
         try:

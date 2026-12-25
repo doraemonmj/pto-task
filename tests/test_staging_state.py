@@ -13,7 +13,7 @@ from unittest import mock
 import staging_scheduler as scheduler
 from staging_store import StageStore, clock, marker
 import staging_worker as worker
-from submit_limits import count_pending
+from submit_limits import count_submissions
 
 PARENT = "task_20261220_100000_1"
 CHILD = "task_20261220_100001_2"
@@ -54,7 +54,8 @@ class StateTests(unittest.TestCase):
     def test_pending_count_follows_child_claim(self):
         store = self.store
         store.request(PARENT).touch()
-        self.assertEqual(count_pending(store.pending, os.getuid()), 1)
+        self.assertEqual(count_submissions(store.state, os.getuid(), False), 1)
+        self.assertEqual(count_submissions(store.state, os.getuid(), True), 1)
         store.transition(self.job, "STAGING")
         self.job["child"] = CHILD
         (store.children / CHILD).write_text(PARENT)
@@ -67,7 +68,8 @@ class StateTests(unittest.TestCase):
         ):
             with self.subTest(phase=phase):
                 self.assertEqual(store.child_state(self.job), phase)
-                self.assertEqual(count_pending(store.pending, os.getuid()), count)
+                self.assertEqual(count_submissions(store.state, os.getuid(), False), count)
+                self.assertEqual(count_submissions(store.state, os.getuid(), True), int(phase != "DONE"))
                 self.assertEqual(store.is_pending(self.job), bool(count))
             if location != store.done:
                 target = store.running if location == store.pending else store.done
@@ -80,9 +82,29 @@ class StateTests(unittest.TestCase):
             with self.subTest(change=change), contextlib.redirect_stderr(io.StringIO()):
                 store.save(dict(self.job, **change))
                 self.assertEqual(store.reconcile(), ({}, True))
-                self.assertEqual(count_pending(store.pending, os.getuid()), 1)
+                self.assertEqual(count_submissions(store.state, os.getuid(), False), 1)
         store.save(self.job)
         self.assertEqual(store.reconcile(), ({PARENT: self.job}, False))
+
+    def test_child_claim_between_scans_shares_parent_slot(self):
+        store = self.store
+        store.request(PARENT).touch()
+        store.transition(self.job, "STAGING")
+        self.job["child"] = CHILD
+        (store.children / CHILD).write_text(PARENT)
+        store.transition(self.job, "HOLDING")
+        (store.pending / CHILD).touch()
+        original_scan = os.scandir
+
+        def claim_on_running_scan(path):
+            if path == store.running:
+                (store.pending / CHILD).rename(store.running / CHILD)
+            return original_scan(path)
+
+        with mock.patch("os.scandir", side_effect=claim_on_running_scan):
+            self.assertEqual(count_submissions(store.state, os.getuid(), True), 1)
+        self.assertTrue((store.running / CHILD).exists())
+        self.assertEqual(count_submissions(store.state, os.getuid(), False), 0)
 
     def test_release_waits_for_every_open_lease(self):
         path = self.root / "readers"

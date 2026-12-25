@@ -215,6 +215,23 @@ class StorageEdges(unittest.TestCase):
 
 
 class QueueEdges(StagingFixture):
+    def test_running_job_counts_through_live_limit_changes(self):
+        policy = self.config.parent / "submit-limits.toml"
+        base = "[default]\nenabled=true\nmax_pending=1\nmax_submits_per_minute=0\n"
+        policy.write_text(base)
+        self.start_daemon()
+        task = self.call("--no-device", "touch started; while [ ! -e finish ]; do sleep .05; done; exit 7")
+        self.wait_for(lambda: (self.root / "started").exists())
+        self.call("--no-device", "true", code=75)
+        policy.write_text(base + "include_running=false\n")
+        waiting = self.call("--no-device", "true")
+        self.call("--cancel", waiting)
+        policy.write_text(base + "include_running=true\n")
+        self.call("--no-device", "true", code=75)
+        (self.root / "finish").touch()
+        self.assertEqual(self.done(task)["EXIT_CODE"], "7")
+        self.call("--no-device", "--run", "true")
+
     def test_daemon_checks_pending_owner_and_honors_hot_exemption(self):
         # Simulate an older submitter that published before a policy change.
         plain = self.call("--no-device", "touch unexpected")
@@ -318,7 +335,7 @@ class QueueEdges(StagingFixture):
         self.assertEqual(header[1], "  任务并发 │ 最大并发：8           8 卡并发：不限")
         self.assertEqual(header[2], "  运行时长 │ 默认上限：3 分钟")
         self.assertEqual(header[3], "           │ 例外用户：duanshijin（不限时）、zhangxingxing（不限时）、yangyaodong（不限时）")
-        self.assertEqual(header[4], "  提交限制 │ 开启                  提交频率：2 次/分钟     排队上限：4 个")
+        self.assertEqual(header[4], "  提交限制 │ 开启                  提交频率：2 次/分钟     排队+运行上限：4 个")
         self.assertEqual(header[5], "  父子任务 │ 开启                  准备并发：2 个          内存预算：256 GiB")
         self.assertTrue(header[6].startswith("           │ 已预约：0 B           剩余额度：256 GiB       系统可用："))
         self.assertEqual(header[7], "  日志清理 │ 开启                  保留时间：3 天")

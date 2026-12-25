@@ -7,7 +7,9 @@ The installer creates this file automatically when it is missing:
 ```
 
 The administrator-owned [submit-limits.toml](submit-limits.toml) beside this
-file controls per-user submission rates and pending counts. Limits start off.
+file controls per-user submission rates and task counts. Limits start off.
+When enabled, `max_pending` includes running jobs by default. Set
+`include_running = false` globally or per user to count queued jobs only.
 See [the configuration guide](../GUIDE_ZH.md#提交限流) for examples.
 
 The administrator-owned [aic-frequencies.conf](aic-frequencies.conf) lists

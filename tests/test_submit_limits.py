@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import submit_limits
-from submit_limits import LimitExceeded, Limits, MINUTE, admit, count_pending, reserve_submission
+from submit_limits import LimitExceeded, Limits, MINUTE, admit, count_submissions, reserve_submission
 
 REPO = Path(__file__).resolve().parents[1]
 USER = pwd.getpwuid(os.getuid()).pw_name
@@ -74,11 +74,11 @@ class SubmitLimitsTests(unittest.TestCase):
         self.assertFalse(any((self.state / "locks").glob("submit-*")))
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\n")
         subprocess.run(self.install, check=True, stdout=subprocess.DEVNULL, env=self.install_env)
-        self.assertIn("排队上限：1 个", self.cli("--list").stdout)
+        self.assertIn("排队+运行上限：1 个", self.cli("--list").stdout)
         self.env["GITHUB_ACTIONS"] = "true"
         rejected = self.cli("--run", "true", code=75)
         self.assertEqual(rejected.stdout, "")
-        self.assertIn("排队数量已达上限", rejected.stderr)
+        self.assertIn("排队和运行任务总数已达上限", rejected.stderr)
         self.assertNotIn("任务已提交", rejected.stderr)
         self.assertEqual(len(list(self.pending.iterdir())), 2)
 
@@ -86,7 +86,7 @@ class SubmitLimitsTests(unittest.TestCase):
         self.policy.write_text(self.initial.replace("\nenabled = false\n", "\nenabled = true\n", 1))
         listed = self.cli("--list").stdout
         self.assertIn("提交频率：3 次/分钟", listed)
-        self.assertIn("排队上限：6 个", listed)
+        self.assertIn("排队+运行上限：6 个", listed)
         for _ in range(3):
             self.cli("true")
         self.assertIn("提交频率已达上限", self.cli("true", alias=True, code=75).stderr)
@@ -133,7 +133,7 @@ class SubmitLimitsTests(unittest.TestCase):
             with mock.patch("time.monotonic_ns", return_value=(1 + i // 3) * MINUTE + i):
                 admit(self.state, self.stage(i), limits, {})
         with mock.patch("time.monotonic_ns", return_value=3 * MINUTE + 6):
-            with self.assertRaisesRegex(LimitExceeded, "排队数量已达上限（6 个）"):
+            with self.assertRaisesRegex(LimitExceeded, "排队和运行任务总数已达上限（6 个）"):
                 admit(self.state, self.stage(6), limits, {})
 
     def test_display_and_overrides(self):
@@ -154,18 +154,18 @@ max_pending = 0
         listed = self.cli("--list").stdout
         lines = listed.splitlines()
         pos = next(i for i, line in enumerate(lines) if "提交限制 │" in line)
-        self.assertRegex(lines[pos], r"提交限制 │ 开启 +提交频率：2 次/分钟 +排队上限：1 个$")
+        self.assertRegex(lines[pos], r"提交限制 │ 开启 +提交频率：2 次/分钟 +排队\+运行上限：1 个$")
         row = lines[pos + 1]
         self.assertTrue(row.startswith("           │ 例外用户："))
-        for entry in (f"{USER}（不限流）", "fast（2 次/分钟，最多排队 20 个）",
-                      "slow（提交频率不限，最多排队 1 个）", "dev.ops（2 次/分钟，排队数量不限）"):
+        for entry in (f"{USER}（不限流）", "fast（2 次/分钟，排队+运行上限：20 个）",
+                      "slow（提交频率不限，排队+运行上限：1 个）", "dev.ops（2 次/分钟，排队+运行上限：不限）"):
             self.assertIn(entry, row)
         for _ in range(3):
             self.cli("true")
         self.policy.write_text(f'[default]\nenabled = false\nmax_pending = 3\n'
                                f'[users."{USER}"]\nenabled = true\nmax_submits_per_minute = 0\n')
         listed = self.cli("--list").stdout
-        self.assertIn(f"提交限制 │ 关闭\n           │ 例外用户：{USER}（提交频率不限，最多排队 3 个）", listed)
+        self.assertIn(f"提交限制 │ 关闭\n           │ 例外用户：{USER}（提交频率不限，排队+运行上限：3 个）", listed)
         self.cli("true", code=75)
 
     def test_project_python_does_not_break_submission(self):
@@ -176,7 +176,7 @@ max_pending = 0
         self.assertIn("提交限制 │ 关闭", self.cli("--list").stdout)
         self.cli("true")
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\n")
-        self.assertIn("排队上限：1 个", self.cli("--list", alias=True).stdout)
+        self.assertIn("排队+运行上限：1 个", self.cli("--list", alias=True).stdout)
         self.cli("true", code=75)
 
     def test_install_repairs_private_policy_but_rejects_hard_links(self):
@@ -199,18 +199,72 @@ max_pending = 0
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\nmax_submits_per_minute = 2\n")
         first = self.cli("--device", "auto", "true").stdout.strip()
         (self.pending / first).write_text("SUBMIT_USER=other\n")
-        self.assertEqual(count_pending(self.pending, os.getuid() + 1), 0)
-        self.assertEqual(count_pending(self.pending, os.getuid()), 1)
+        self.assertEqual(count_submissions(self.state, os.getuid() + 1, True), 0)
+        self.assertEqual(count_submissions(self.state, os.getuid(), True), 1)
         self.cli("true", code=75)
         self.cli("--cancel", first)
         second = self.cli("--no-device", "true", alias=True).stdout.strip()
         (self.pending / second).rename(self.state / "running" / second)
+        self.assertIn("排队和运行任务总数已达上限", self.cli("--run", "true", code=75).stderr)
+        (self.state / "running" / second).rename(self.state / "done" / second)
         rejected = self.cli("--run", "true", code=75)
         self.assertIn("提交频率已达上限", rejected.stderr)
         self.assertIn("秒后重试", rejected.stderr)
         self.assertEqual([p.name for p in self.pending.iterdir()], [second + ".env"])
         self.policy.write_text("[default]\nenabled = true\nmax_pending = 1\nmax_submits_per_minute = 0\n")
         self.cli("true")
+
+    def test_live_running_policy_and_user_override(self):
+        base = "[default]\nenabled=true\nmax_pending=2\nmax_submits_per_minute=0\n"
+        self.policy.write_text(base)
+        first = self.cli("--device", "auto", "true").stdout.strip()
+        running = self.state / "running" / first
+        (self.pending / first).rename(running)
+        second = self.cli("--no-device", "true").stdout.strip()
+        self.assertIn("排队和运行任务总数已达上限", self.cli("true", alias=True, code=75).stderr)
+        self.assertEqual(count_submissions(self.state, os.getuid() + 1, True), 0)
+
+        queued = base + "include_running=false\n"
+        self.policy.write_text(queued)
+        self.assertIn("排队上限：2 个", self.cli("--list").stdout)
+        third = self.cli("true", alias=True).stdout.strip()
+        self.assertIn("排队数量已达上限", self.cli("true", code=75).stderr)
+        self.cli("--cancel", third)
+        self.policy.write_text(queued + f'[users."{USER}"]\ninclude_running=true\n')
+        self.assertIn(f"{USER}（提交频率不限，排队+运行上限：2 个）", self.cli("--list").stdout)
+        self.cli("true", code=75)
+        self.assertTrue(running.exists())
+        self.assertTrue((self.pending / second).exists())
+        # The terminal result can be visible before running/ is cleaned up.
+        (self.state / "done" / first).write_text("EXIT_CODE=7\n")
+        self.cli("true")
+
+    def test_claim_between_queue_scans_counts_once(self):
+        task = self.stage(10)
+        admit(self.state, task, Limits(True, 0, 2), {})
+        running = self.state / "running"
+        original_scan = os.scandir
+
+        def claim_on_running_scan(path):
+            if path == running:
+                (self.pending / task).rename(running / task)
+            return original_scan(path)
+
+        with mock.patch("os.scandir", side_effect=claim_on_running_scan):
+            self.assertEqual(count_submissions(self.state, os.getuid(), True), 1)
+        self.assertTrue((running / task).exists())
+        self.assertEqual(count_submissions(self.state, os.getuid(), False), 0)
+
+    def test_running_ignores_non_tasks_and_symlinks(self):
+        running = self.state / "running"
+        task = "task_20260101_000000_1"
+        (running / task).touch()
+        (running / (task + ".env")).touch()
+        (running / (task + "2")).symlink_to(running / task)
+        (running / (task + "3")).mkdir()
+        (running / ("stage_" + task + "4")).touch()
+        (running / ".dispatch-lock.env").touch()
+        self.assertEqual(count_submissions(self.state, os.getuid(), True), 1)
 
     def test_installed_host_policy_without_overrides(self):
         self.env.pop("TASKQUEUE_CONF")
@@ -236,13 +290,14 @@ max_pending = 0
         self.assertEqual(list(self.pending.iterdir()), [])
 
     def test_concurrent_clients(self):
-        for rate, pending in ((0, 3), (2, 0)):
+        (self.state / "running" / "task_20260101_000000_1").touch()
+        for rate, pending in ((0, 4), (2, 0)):
             self.policy.write_text(f"[default]\nenabled = true\nmax_pending = {pending}\n"
                                    f"max_submits_per_minute = {rate}\n")
             with concurrent.futures.ThreadPoolExecutor(12) as pool:
                 results = list(pool.map(lambda n: self.cli("true", alias=n % 2, code=None), range(12)))
             accepted = [r.stdout.strip() for r in results if r.returncode == 0]
-            self.assertEqual(len(accepted), rate or pending, results)
+            self.assertEqual(len(accepted), rate or (pending - 1), results)
             self.assertEqual(sum(r.returncode == 75 for r in results), 12 - len(accepted))
             self.assertEqual({p.name for p in self.pending.iterdir()},
                              {name + suffix for name in accepted for suffix in ("", ".env")})
@@ -266,11 +321,11 @@ max_pending = 0
                 return function(*args)
             return wrapper
 
-        with mock.patch.multiple(submit_limits, count_pending=checked(count_pending),
+        with mock.patch.multiple(submit_limits, count_submissions=checked(count_submissions),
                                  reserve_submission=checked(reserve_submission),
                                  publish=checked(submit_limits.publish)):
             admit(self.state, self.stage(1), Limits(enabled=True), {})
-        self.assertEqual(calls, ["count_pending", "reserve_submission", "publish"])
+        self.assertEqual(calls, ["count_submissions", "reserve_submission", "publish"])
 
     def test_uid_isolation(self):
         limits = Limits(True, 1, 1)
@@ -283,7 +338,7 @@ max_pending = 0
             admit(self.state, self.stage(2), limits, {})
             with self.assertRaisesRegex(LimitExceeded, "提交频率"):
                 admit(self.state, self.stage(3), limits, {})
-        with self.assertRaisesRegex(LimitExceeded, "排队数量"):
+        with self.assertRaisesRegex(LimitExceeded, "排队和运行任务总数"):
             admit(self.state, self.stage(4), limits, {})
 
     def test_clock_rollback_and_reboot(self):
@@ -319,7 +374,8 @@ max_pending = 0
         self.assertEqual(list((self.state / "locks").rglob("at-*")), [])
 
     def test_invalid_policy(self):
-        for value in ("enabled = yes", "max_pending = -2", "max_submits_per_minute = -01",
+        for value in ("include_running = 1", "include_running=true\ninclude_running=false",
+                      "enabled = yes", "max_pending = -2", "max_submits_per_minute = -01",
                       "max_pending = -0", "max_pending = 1\nmax_pending = 2",
                       "max_submit = 3", "[users.bad]\nenabled = on"):
             self.policy.write_text("[default]\n" + value + "\n")
