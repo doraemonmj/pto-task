@@ -253,11 +253,15 @@ class StagingTests(StagingFixture):
             "[default]\nenabled=true\nmax_submits_per_minute=0\nmax_pending=1\n"
         )
         (self.root / "pause-limit").touch()
+        (self.root / "hold-limit").touch()
         self.start_daemon()
         job = self.call(*self.args("limit"))
         self.wait_for(lambda: self.state_of(job).get("child"))
         self.call("--no-device", "echo refused", code=75)
         (self.root / "pause-limit").unlink()
+        self.wait_for(lambda: (self.root / "running-limit").exists())
+        self.call("--no-device", "echo refused", code=75)
+        (self.root / "hold-limit").unlink()
         self.assertEqual(self.wait_phase(job, "DONE")["code"], 0)
         self.call("--no-device", "--run", "echo accepted")
 

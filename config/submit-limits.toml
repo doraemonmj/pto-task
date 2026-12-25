@@ -4,7 +4,9 @@
 [default]
 enabled = false
 max_submits_per_minute = 3
+# max_pending 默认合计排队和运行中的任务。将 include_running 设为 false 只计排队。
 max_pending = 6
+include_running = true
 
 # 未指定的字段继承全局配置。即使全局关闭，也可以单独开启。
 # [users.alice]

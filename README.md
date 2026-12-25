@@ -250,8 +250,13 @@ nonnegative value to keep the other limit. Other negative values are invalid.
 Both CLI aliases count all jobs per UID, including CPU jobs.
 `max_submits_per_minute` counts accepted submissions over a rolling 60 seconds
 using a monotonic clock. The window resets on host reboot.
-`max_pending` counts only queued tasks. Cancellation frees a pending slot
-immediately and leaves the submission in the rolling window. A refusal prints
+`max_pending` caps queued and running jobs together. This also applies to
+existing policies that omit `include_running`. Set `include_running = false`
+globally or per user to count only queued jobs. The next submission uses
+the current policy, including for jobs already in the queue or running.
+A staged parent and its device child share one slot through device execution.
+Finishing or cancelling a job frees its slot and leaves the submission in
+the rolling window. A refusal prints
 the reason on stderr and exits 75 without a task ID. Positive quotas are
 client checks. The daemon also enforces explicit denials using the queue
 file owner before dispatch and during staging. A denied pending task can
