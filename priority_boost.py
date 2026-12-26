@@ -1,0 +1,154 @@
+"""Admin-only, expiring moves to the front of the pending queue."""
+
+import fcntl
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import syslog
+import tempfile
+import time
+from contextlib import ExitStack
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from staging_store import ID as TASK_ID, StageStore
+
+TTL_NS = 30 * 60 * 1_000_000_000
+
+
+def pending_stamp(state, task_id):
+    """Bind the decision to this publication, even if an ID is later reused."""
+    try:
+        info = (state / "pending" / task_id).lstat()
+    except FileNotFoundError:
+        return None
+    store = StageStore(state)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (store.kills / task_id).exists():
+        return None
+    if (store.children / task_id).is_file():
+        parent = store.parent_of(task_id)
+        if any((store.kills / (prefix + parent)).exists() for prefix in ("cancel_", "stage_")):
+            return None
+    return info.st_ctime_ns
+
+
+def active_boosts(ledger, state, now):
+    # File order is dispatch order. The scheduler matches these same fields
+    # against its existing batched stat snapshot, without running Python.
+    try:
+        info = ledger.lstat()
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+        raise ValueError(f"置顶记录权限异常: {ledger}")
+    try:
+        lines = ledger.read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        # A concurrent unboost may have removed the last record.
+        return {}
+    active = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 3 or not TASK_ID.fullmatch(fields[0]):
+            continue
+        task_id, stamp, expiry = fields
+        if not all(re.fullmatch(r"[1-9][0-9]{18}", n) for n in (stamp, expiry)):
+            continue
+        if int(expiry) > now and pending_stamp(state, task_id) == int(stamp):
+            active[task_id] = (int(stamp), int(expiry))
+    return active
+
+
+def reorder(active, requested, action, now):
+    """Keep the ordering policy independent of locks and storage."""
+    if action == "unboost":
+        for task_id in requested:
+            if task_id not in active:
+                raise ValueError(f"{task_id} 当前没有置顶")
+        entries = {}
+    else:
+        entries = {task_id: (stamp, now + TTL_NS) for task_id, stamp in requested.items()}
+    entries.update((i, v) for i, v in active.items() if i not in requested)
+    return entries
+
+
+def publish(ledger, entries):
+    if not entries:
+        ledger.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile("w", dir=ledger.parent, delete=False) as out:
+        try:
+            for task_id, (stamp, expiry) in entries.items():
+                out.write(f"{task_id} {stamp} {expiry}\n")
+            out.flush()
+            os.fchmod(out.fileno(), 0o644)
+            os.replace(out.name, ledger)
+        finally:
+            Path(out.name).unlink(missing_ok=True)
+
+
+def update(action, ledger, state, ids):
+    if os.geteuid() != 0:
+        raise PermissionError("只有 root 可以置顶或撤销置顶")
+    if action not in ("boost", "unboost") or not ids:
+        raise ValueError("请指定 boost 或 unboost 和至少一个任务 ID")
+    if len(set(ids)) != len(ids) or not all(TASK_ID.fullmatch(i) for i in ids):
+        raise ValueError("任务 ID 格式错误或重复")
+    directory = ledger.parent.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid or directory.st_mode & 0o022:
+        raise ValueError("置顶记录目录必须由 root 管理且不可由其他用户写入")
+
+    with ExitStack() as locks:
+        # Serialize administrators, then publish between dispatch snapshots.
+        lock = locks.enter_context((ledger.parent / ".priority.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        dispatch = state / "running" / ".dispatch-lock.env"
+        if dispatch.exists():
+            fcntl.flock(locks.enter_context(dispatch.open("rb")), fcntl.LOCK_EX)
+        requested = {}
+        for task_id in ids:
+            stamp = pending_stamp(state, task_id)
+            if stamp is None:
+                raise ValueError(f"{task_id} 不在 Pending 队列或已请求取消")
+            # The CLI cancel path and legacy daemons lock this same inode.
+            fd = os.open(state / "pending" / task_id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            locks.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.fstat(fd).st_ctime_ns != stamp or pending_stamp(state, task_id) != stamp:
+                raise ValueError(f"{task_id} 的排队状态已变化，请重试")
+            requested[task_id] = stamp
+
+        now = time.time_ns()
+        active = active_boosts(ledger, state, now)
+        publish(ledger, reorder(active, requested, action, now))
+
+    # Logging should not hold up the next dispatch.
+    actor = os.environ.get("SUDO_USER", "root")
+    syslog.openlog("pto-task", facility=syslog.LOG_AUTHPRIV)
+    for task_id in ids:
+        syslog.syslog(syslog.LOG_NOTICE, f"admin={actor} priority={action} task={task_id}")
+
+
+def main(action, path, state_dir, aging, *ids):
+    ledger, state = Path(path), Path(state_dir)
+    if action == "list":
+        for rank, (task_id, (_, expiry)) in enumerate(
+            active_boosts(ledger, state, time.time_ns()).items(), 1
+        ):
+            until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expiry // 10**9))
+            print(f"置顶 #{rank}  {task_id}  到期 {until}")
+        return
+    if action == "boost" and int(aging) <= 0:
+        raise ValueError("PRIORITY_AGING_SECONDS=0 已关闭优先队列")
+    update(action, ledger, state, ids)
+    print("已置顶（最长 30 分钟）" if action == "boost" else "已撤销置顶", *ids)
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (ValueError, OSError) as exc:
+        sys.exit(f"错误: {exc}")

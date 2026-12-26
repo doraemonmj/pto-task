@@ -26,7 +26,7 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 [[ "$(readlink -f "$BIN_DIR/pypto-setup")" == "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -x "$INSTALL_ROOT/app/task-submit" ]]
 [[ -f "$INSTALL_ROOT/app/monitor.py" ]]
-for module in task_staging staging_store staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency; do
+for module in task_staging staging_store staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do
     [[ -f "$INSTALL_ROOT/app/$module.py" ]]
 done
 grep -q '^MEMORY_BUDGET=auto ' "$INSTALL_ROOT/config/taskqueue.conf"
@@ -43,6 +43,8 @@ grep -Fq 'Omit `--freq` by default' "$TEST_ROOT/full-skill"
 [[ -f "$INSTALL_ROOT/config/aic-frequencies.conf" ]]
 for client in task-submit pto-task; do
     "$BIN_DIR/$client" --help > "$TEST_ROOT/help"
+    grep -Fq -- '--priority boost' "$TEST_ROOT/help"
+    grep -Fq -- '--priority unboost' "$TEST_ROOT/help"
     grep -Fq 'task-submit --skill staging' "$TEST_ROOT/help"
     "$BIN_DIR/$client" --skill staging > "$TEST_ROOT/staging-skill"
     ! grep -Fq 'pto-filepin list' "$TEST_ROOT/help" || exit 1

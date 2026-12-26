@@ -256,7 +256,9 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
 管理:
   task-submit --list                           查看调度、父子任务内存预算、提交限制、日志清理及队列
   账号被禁止提交或超过提交频率、任务数量上限时返回 75，不入队。默认合计排队和运行中的任务。
-  task-submit --priority [list]                查看优先排队授权及剩余时间
+  task-submit --priority [list]                查看应急置顶及优先排队授权
+  sudo task-submit --priority boost <task-id>...   按给定顺序置顶 Pending 任务，最长 30 分钟
+  sudo task-submit --priority unboost <task-id>... 撤销指定任务的置顶
   sudo task-submit --priority grant <user> [--days N]  授权优先排队（默认/最多 14 天）
   sudo task-submit --priority revoke <user>    立即撤销授权
   task-submit --cancel <task-id>               取消尚未执行的任务
@@ -2327,6 +2329,9 @@ priority_list() {
         echo "${C_RED}错误: 优先队列组件未安装完整，请重新运行 setup.sh${C_RESET}" >&2
         return 1
     fi
+    if [[ -s "${PRIORITY_FILE%.conf}-boost.conf" && "${PRIORITY_AGING_SECONDS:-1800}" != 0 ]]; then
+        priority_boost_cmd list || echo "应急置顶信息暂不可用" >&2
+    fi
     priority_load_grants
     if (( ${#PRIORITY_GRANT_UNTIL[@]} == 0 )); then
         echo "优先队列: 无有效授权"
@@ -2418,6 +2423,15 @@ priority_revoke() {
     fi
 }
 
+priority_boost_cmd() {
+    if [[ "$1" != list && $EUID -ne 0 ]]; then
+        echo "错误: 只有 root 可以置顶或撤销置顶" >&2
+        return 1
+    fi
+    command -p python3 -I -B "$SCRIPT_DIR/priority_boost.py" "$1" \
+        "${PRIORITY_FILE%.conf}-boost.conf" "$STATE_DIR" "${PRIORITY_AGING_SECONDS:-1800}" "${@:2}"
+}
+
 priority_cmd() {
     local action="${1:-list}"
     shift || true
@@ -2427,10 +2441,11 @@ priority_cmd() {
     fi
     case "$action" in
         list) priority_list ;;
+        boost|unboost) priority_boost_cmd "$action" "$@" ;;
         grant) priority_grant "$@" ;;
         revoke) priority_revoke "$@" ;;
         *)
-            echo "${C_RED}错误: --priority 只支持 list / grant / revoke${C_RESET}" >&2
+            echo "${C_RED}错误: --priority 只支持 list / boost / unboost / grant / revoke${C_RESET}" >&2
             return 1
             ;;
     esac
@@ -2586,6 +2601,9 @@ list_tasks() {
             priority_tag=""
             if (( index < priority_count )); then
                 priority_tag="[优先 #$((index + 1))] "
+                if (( index < SCHEDULER_BOOST_COUNT )); then
+                    priority_tag+="[应急置顶] "
+                fi
             fi
             has_any=true
             local tid submit_user

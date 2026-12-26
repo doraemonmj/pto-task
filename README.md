@@ -368,6 +368,39 @@ is unchanged.
 
 ### Priority queue
 
+#### Emergency task ordering
+
+Only root can move one or more pending requests to the front or undo that move.
+Copy IDs from the Pending section of `task-submit --list`. For a staged job,
+use the published device child's ID.
+
+```bash
+sudo task-submit --priority boost <task-id-1> <task-id-2>
+task-submit --priority list
+sudo task-submit --priority unboost <task-id-1>
+```
+
+Each batch takes the front positions in argument order for 30 minutes.
+Boosting again moves only the selected requests and refreshes their deadlines.
+Duplicate, invalid or non-pending IDs reject the entire batch. All IDs in an
+`unboost` request must have an active boost. Any user can check expiry times
+with `--priority list` and see `[应急置顶]` beside boosted entries in `--list`.
+
+A waiting boosted request blocks later dispatch, including same-tick backfill.
+Running jobs continue normally. Device pools, concurrency limits, runtime caps
+and admission checks still apply. A boost ends on start or cancellation.
+Expiry and manual removal restore the original ordering, including any
+priority earned through aging or a user grant. Setting `PRIORITY_AGING_SECONDS=0`
+disables boosts and rejects new ones.
+
+`priority_boost.py` atomically updates `config/taskqueue-priority-boost.conf`
+and logs successful changes to syslog under `pto-task`. Each row identifies a
+pending publication by task ID and ctime in nanoseconds, followed by its expiry
+in Unix nanoseconds. The scheduler ignores stale rows immediately. The next
+administrative change drops them from the file.
+
+#### User grants and aging
+
 An administrator can give a user time-limited head-of-queue ordering:
 
 ```bash
@@ -391,8 +424,9 @@ The queue orders tasks by when they became eligible. An ordinary task joins
 after its full wait. A granted task joins at submission or when its grant
 starts, whichever is later. When both qualify, the earlier entry time wins.
 Ties use submission time and then task ID. If metadata for a pending
-task cannot be read, dispatch retries on the next tick. The scheduler tries priority heads in FIFO order. If it starts a head and the next
-head has to wait for devices, it can use the remaining cards for one pass over
+task cannot be read, dispatch retries on the next tick. After boosted tasks,
+the scheduler tries priority heads in FIFO order. If it starts a head and the next
+unboosted head has to wait for devices, it can use the remaining cards for one pass over
 the rest of that tick's queue snapshot. Eligible jobs request at least one
 card and fewer cards than the waiting head. Priority jobs are considered before
 ordinary jobs, and pool reservations and admission limits still apply.

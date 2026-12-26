@@ -69,6 +69,10 @@ device_request_count() {
 # so the fixture can script any ownership/age combination without root or sleep.
 cat > "$FAKE_BIN/stat" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == -c && "$2" == '%u:%a' && "$4" == "$PRIORITY_TEST_BOOST" ]]; then
+    printf '%s\n' "${PRIORITY_TEST_MODE:-0:644}"
+    exit 0
+fi
 if [[ "${1:-}" == '--printf=%U %.9Z %n\0' ]]; then
     printf 'called\n' >> "${PRIORITY_STAT_CALLS:?}"
     [[ "${PRIORITY_STAT_FAIL:-0}" == 1 ]] && exit 1
@@ -102,6 +106,7 @@ add_entry() {
 
 reset_case() {
     rm -f "$PENDING_DIR"/task_*
+    rm -f "$PRIORITY_TEST_BOOST"
     : > "$PRIORITY_STAT_FIXTURE"
     rm -f "$PRIORITY_STAT_CALLS"
     : > "$PRIORITY_FILE"
@@ -126,6 +131,7 @@ grant() {
 
 OLD=task_20260101_000001_101
 NEW=task_20260101_000002_102
+export PRIORITY_TEST_BOOST="${PRIORITY_FILE%.conf}-boost.conf"
 
 # Baseline: below the aging threshold and without a grant, glob order stands.
 reset_case
@@ -639,6 +645,62 @@ SH
         fail "a previously cancelled head allowed a backfill start"
     fi
     rm "$FAKE_BIN/flock"
+)
+
+# A batch outranks both user grants and aged jobs. When the first member
+# starts, a blocked second member must not open same-tick backfill.
+(
+    reset_case
+    AVAILABLE_DEVICES=0,1,2,3,4,5,6,7
+    MAX_CONCURRENT=8
+    BUSY_DEVICES=""
+    STARTED=""
+    T4=task_20260101_000004_204
+    grant bob "$FUTURE"
+    add_job "$T1" auto alice 2100
+    add_job "$T2" auto:2 bob 120
+    add_job "$T3" auto:8 carol 80
+    add_job "$T4" auto:2 carol 40
+    printf '%s %s000000000 %s000000000\n' \
+        "$T4" "$((NOW-40))" "$FUTURE" "$T3" "$((NOW-80))" "$FUTURE" > "$PRIORITY_TEST_BOOST"
+    priority_load_boosts "$((FUTURE * 1000000000 - 1))"
+    assert_eq 2 "${#PRIORITY_BOOST_RANK[@]}" "last nanosecond before expiry"
+    priority_load_boosts "$((FUTURE * 1000000000))"
+    assert_eq 0 "${#PRIORITY_BOOST_RANK[@]}" "deadline is exclusive"
+    assert_eq "$T4 $T3 $T1 $T2" "$(ordered_basenames)" "emergency batch ahead of aging and grants"
+    assert_eq "$T1 $T2 $T3 $T4" "$(PRIORITY_AGING_SECONDS=0 ordered_basenames)" "disabled boosts"
+    assert_eq "$T1 $T2 $T3 $T4" "$(PRIORITY_TEST_MODE=1001:644 ordered_basenames)" "non-root ledger"
+    assert_eq "$T1 $T2 $T3 $T4" "$(PRIORITY_TEST_MODE=0:664 ordered_basenames)" "writable ledger"
+    (
+        source "$REPO_DIR/schedulers/pool_aware_reservation.sh"
+        scheduler_schedule_tick
+        assert_eq "$T4" "$STARTED" "reservations also respect the emergency barrier"
+        printf 'DEVICE=auto:2\n' > "$PENDING_DIR/$T4"
+    )
+    scheduler_schedule_tick
+    assert_eq "$T4" "$STARTED" "no backfill past the next boosted request"
+    : > "$PRIORITY_STAT_FIXTURE"
+    add_entry "$T1" alice 2100
+    add_entry "$T2" bob 120
+    add_entry "$T3" carol 80
+    scheduler_schedule_tick
+    assert_eq "$T4" "$STARTED" "boost still blocks on subsequent ticks"
+    BUSY_DEVICES=""
+    CURRENT_JOBS=0
+    scheduler_schedule_tick
+    assert_eq "$T4 $T3" "$STARTED" "next boost receives all eight cards"
+    : > "$PRIORITY_STAT_FIXTURE"
+    add_entry "$T1" alice 2100
+    add_entry "$T2" bob 120
+    assert_eq "$T1 $T2" "$(ordered_basenames)" "resumes original priority order"
+
+    # Expiring a boost does not discard the independent aging qualification.
+    printf '%s %s000000000 %s000000000\n' \
+        "$T2" "$((NOW-120))" "$PAST" "$T1" "$((NOW-2100))" "$PAST" > "$PRIORITY_TEST_BOOST"
+    scheduler_order_pending_tasks
+    assert_eq 0 "$SCHEDULER_BOOST_COUNT" "no expired boosts"
+    assert_eq 2 "$SCHEDULER_PRIORITY_COUNT" "aging and grants survive expiry"
+    assert_eq "$T1 $T2" "$(ordered_basenames)" "expired boost follows original entry time"
 )
 
 # Ledger query helpers: only unexpired grants are visible.

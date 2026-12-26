@@ -115,6 +115,33 @@ priority_remove_grant() {
     ) 9>>"$dir/.priority.lock"
 }
 
+# The administrator publishes an ordered batch separately from user grants.
+# Record format: task_id publication_ctime_ns expiry_ns. Expired or replaced
+# requests lose their position without a write by the daemon or a timer.
+declare -gA PRIORITY_BOOST_RANK=()
+priority_load_boosts() {
+    local now_ns=$1 ledger id stamp expiry extra rank=0 state="${PENDING_DIR%/*}" parent
+    PRIORITY_BOOST_RANK=()
+    [[ -n "${PRIORITY_FILE:-}" ]] || return 0
+    ledger="${PRIORITY_FILE%.conf}-boost.conf"
+    [[ -f "$ledger" && ! -L "$ledger" && -r "$ledger" ]] || return 0
+    # A writable or user-owned file must never confer administrator priority.
+    [[ $(stat -c '%u:%a' -- "$ledger" 2>/dev/null) =~ ^0:[0-7][0145][0145]$ ]] || return 0
+    while read -r id stamp expiry extra; do
+        [[ $id =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ && -z "$extra" &&
+           $stamp =~ ^[1-9][0-9]{18}$ && $expiry =~ ^[1-9][0-9]{18}$ ]] || continue
+        (( expiry > now_ns )) || continue
+        [[ ! -f "$state/kill/$id" ]] || continue
+        if [[ -f "$state/staging/children/$id" ]]; then
+            parent=$(<"$state/staging/children/$id") || continue
+            [[ "$parent" =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ &&
+               ! -f "$state/kill/cancel_$parent" && ! -f "$state/kill/stage_$parent" ]] || continue
+        fi
+        PRIORITY_BOOST_RANK["$id $stamp"]=$((rank++))
+    done < "$ledger"
+    return 0
+}
+
 # --- Priority ordering ------------------------------------------------------
 #
 # Head-of-queue grants are evaluated on every tick, so they need no timer and
@@ -130,16 +157,18 @@ priority_remove_grant() {
 
 SCHEDULER_ORDERED_TASKS=()
 SCHEDULER_PRIORITY_COUNT=0
+SCHEDULER_BOOST_COUNT=0
 
 scheduler_order_pending_tasks() {
     local report_error="${1:-log}"
-    local file owner ctime rest record now_ns threshold submitted_ns entry_ns grant_ns
-    local -a priority_records=()
+    local file owner ctime rest record now_ns threshold submitted_ns entry_ns grant_ns key
+    local -a priority_records=() boosted=()
     local -a files=() normal=()
     local -A classified=()
     local has_staged=0
 
     SCHEDULER_PRIORITY_COUNT=0
+    SCHEDULER_BOOST_COUNT=0
     SCHEDULER_ORDERED_TASKS=()
     for file in "$PENDING_DIR"/task_*; do
         [[ "$file" != *.env && -f "$file" ]] || continue
@@ -178,6 +207,7 @@ scheduler_order_pending_tasks() {
 
     priority_load_grants || return 1
     now_ns=$(date +%s%N) || return 1
+    priority_load_boosts "$now_ns" || return 1
 
     # Publication renames the pending file and sets its ctime.
     # Batch stat inputs to stay below ARG_MAX even on a backed-up queue.
@@ -188,6 +218,12 @@ scheduler_order_pending_tasks() {
         file=${rest#* }
         [[ -n "$owner" && "$ctime" =~ ^[0-9]+\.[0-9]{9}$ && -n "$file" ]] || continue
         submitted_ns=${ctime/./}
+        key="${file##*/} $submitted_ns"
+        if [[ -n "${PRIORITY_BOOST_RANK[$key]+set}" ]]; then
+            boosted[${PRIORITY_BOOST_RANK[$key]}]="$file"
+            classified["$file"]=priority
+            continue
+        fi
         entry_ns=""
         if (( (now_ns - submitted_ns) / 1000000000 >= threshold )); then
             entry_ns=$((submitted_ns + threshold * 1000000000))
@@ -230,6 +266,11 @@ scheduler_order_pending_tasks() {
             "$report_error" "defer dispatch: incomplete priority ordering"
             return 1
         fi
+    fi
+    SCHEDULER_BOOST_COUNT=${#boosted[@]}
+    if (( SCHEDULER_BOOST_COUNT )); then
+        SCHEDULER_ORDERED_TASKS=("${boosted[@]}" "${SCHEDULER_ORDERED_TASKS[@]}")
+        SCHEDULER_PRIORITY_COUNT=$((SCHEDULER_PRIORITY_COUNT + SCHEDULER_BOOST_COUNT))
     fi
     SCHEDULER_ORDERED_TASKS+=("${normal[@]}")
 }

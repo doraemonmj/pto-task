@@ -686,7 +686,10 @@ scheduler_schedule_tick() {
                 if (( backfill_below )) && scheduler_host_is_full "$device_root"; then break; fi
                 ;;
             defer)
-                if (( priority_started && pending_device_count > 1 )) && [[ "$task_file" == "$waiting_priority" ]]; then
+                # A waiting emergency request keeps its place even when an
+                # earlier member of the same batch started during this tick.
+                if (( index >= SCHEDULER_BOOST_COUNT && priority_started && pending_device_count > 1 )) &&
+                   [[ "$task_file" == "$waiting_priority" ]]; then
                     case "$SCHEDULER_DECISION_REASON" in
                         device_in_use|no_free_device|reservation_created)
                             scheduler_host_is_full "$device_root" && break

@@ -29,6 +29,7 @@ bash tests/test_device_policy.sh
 bash tests/test_reap_orphans_race.sh
 bash tests/test_scheduler_core.sh
 bash tests/test_priority_queue.sh
+python3 -B -m unittest discover -s tests -p 'test_priority_boost.py'
 bash tests/test_pool_aware_reservation.sh
 bash tests/test_device_group_affinity.sh
 bash tests/test_whitelist_pools.sh
