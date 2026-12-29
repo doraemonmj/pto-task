@@ -12,6 +12,9 @@
 # writes this file; the daemon's configuration-directory ownership check makes
 # that directory unavailable to ordinary users.
 
+# shellcheck source=_task_ids.sh
+source "${BASH_SOURCE[0]%/*}/_task_ids.sh" || return 1
+
 PRIORITY_GRANT_MAX_DAYS=14
 
 # The daemon sources this module inside load_scheduler(). Keep username keys
@@ -149,13 +152,13 @@ priority_load_boosts() {
     # A writable or user-owned file must never confer administrator priority.
     [[ $(stat -c '%u:%a' -- "$ledger" 2>/dev/null) =~ ^0:[0-7][0145][0145]$ ]] || return 0
     while read -r id stamp expiry extra; do
-        [[ $id =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ && -z "$extra" &&
+        [[ $id =~ ^${QUEUE_TASK_ID_PATTERN}$ && -z "$extra" &&
            $stamp =~ ^[1-9][0-9]{18}$ && $expiry =~ ^[1-9][0-9]{18}$ ]] || continue
         (( expiry > now_ns )) || continue
         [[ ! -f "$state/kill/$id" ]] || continue
         if [[ -f "$state/staging/children/$id" ]]; then
             parent=$(<"$state/staging/children/$id") || continue
-            [[ "$parent" =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ &&
+            [[ "$parent" =~ ^${QUEUE_TASK_ID_PATTERN}$ &&
                ! -f "$state/kill/cancel_$parent" && ! -f "$state/kill/stage_$parent" ]] || continue
         fi
         PRIORITY_BOOST_RANK["$id $stamp"]=$((rank++))
@@ -182,49 +185,51 @@ SCHEDULER_BOOST_COUNT=0
 SCHEDULER_EMERGENCY_COUNT=0
 
 scheduler_order_pending_tasks() {
+    local LC_ALL=C
     local report_error="${1:-log}"
     local file owner ctime rest record now_ns threshold submitted_ns entry_ns grant_ns key
     local -a priority_records=() boosted=()
     local -a files=() normal=()
     local -A classified=()
-    local has_staged=0 emergency_count=0
+    local order_by_time=0 name last_ns=0 last_file="" sort_normal=0 emergency_count=0
 
     SCHEDULER_PRIORITY_COUNT=0
     SCHEDULER_BOOST_COUNT=0
     SCHEDULER_EMERGENCY_COUNT=0
     SCHEDULER_ORDERED_TASKS=()
-    for file in "$PENDING_DIR"/task_*; do
+    for file in "$PENDING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [[ "$file" != *.env && -f "$file" ]] || continue
         files+=("$file")
-        [[ -f "${PENDING_DIR%/*}/staging/children/${file##*/}" ]] && has_staged=1
+        if [[ "${file##*/}" != task_* || -f "${PENDING_DIR%/*}/staging/children/${file##*/}" ]]; then
+            order_by_time=1
+        fi
     done
     # Only the read-only preload snapshot includes parents. Dispatch and
     # --list still see device requests strictly from child publication onward.
     if [[ "${2:-}" == preload ]]; then
-        for file in "$PENDING_DIR"/stage_task_*; do
-            [[ "${file##*/}" =~ ^stage_task_[0-9]{8}_[0-9]{6}_[0-9]+$ && -f "$file" ]] || continue
+        for file in "$PENDING_DIR"/stage_*; do
+            name=${file##*/}
+            [[ "${name#stage_}" =~ ^${QUEUE_TASK_ID_PATTERN}$ && -f "$file" ]] || continue
             files+=("$file")
-            has_staged=1
+            order_by_time=1
         done
     fi
     (( ${#files[@]} )) || return 0
 
-    # A child ID can precede publication by minutes. Order mixed queues by
-    # actual enqueue ctime, including when priority aging is disabled.
-    if (( has_staged )); then
-        local -a ordered=()
-        while IFS= read -r -d '' record; do
-            ordered+=("${record#* }")
-        done < <(printf '%s\0' "${files[@]}" |
-            LC_ALL=C xargs -0 -r stat --printf='%.9Z %n\0' -- 2>/dev/null |
-            LC_ALL=C sort -z -k1,1n -k2)
-        (( ${#ordered[@]} == ${#files[@]} )) || return 1
-        files=("${ordered[@]}")
-    fi
-
+    # Short IDs are random and a child may be allocated before publication.
+    # Use enqueue ctime for mixed queues, reusing the priority stat batch below.
     threshold="${PRIORITY_AGING_SECONDS:-0}"
     if [[ ! "$threshold" =~ ^[0-9]+$ ]] || (( threshold == 0 )); then
-        SCHEDULER_ORDERED_TASKS=("${files[@]}")
+        if (( order_by_time && ${#files[@]} > 1 )); then
+            while IFS= read -r -d '' record; do
+                SCHEDULER_ORDERED_TASKS+=("${record#* }")
+            done < <(printf '%s\0' "${files[@]}" |
+                LC_ALL=C xargs -0 -r stat --printf='%.9Z %n\0' -- 2>/dev/null |
+                LC_ALL=C sort -z -k1,1n -k2)
+            (( ${#SCHEDULER_ORDERED_TASKS[@]} == ${#files[@]} )) || return 1
+        else
+            SCHEDULER_ORDERED_TASKS=("${files[@]}")
+        fi
         return 0
     fi
 
@@ -271,7 +276,7 @@ scheduler_order_pending_tasks() {
             priority_records+=("$entry_ns $submitted_ns $file")
             classified["$file"]=priority
         else
-            classified["$file"]=normal
+            classified["$file"]=$submitted_ns
         fi
     done < <(printf '%s\0' "${files[@]}" |
         LC_ALL=C xargs -0 -r stat --printf='%U %.9Z %n\0' -- 2>/dev/null)
@@ -282,7 +287,17 @@ scheduler_order_pending_tasks() {
         [[ -f "$file" ]] || continue
         case "${classified[$file]:-}" in
             priority) ;;
-            normal) normal+=("$file") ;;
+            [0-9]*)
+                submitted_ns=${classified[$file]}
+                # Skip sort when the glob is already in enqueue order, even
+                # on filesystems where adjacent publications share a ctime.
+                if (( submitted_ns < last_ns )) ||
+                   { (( submitted_ns == last_ns )) && [[ "$file" < "$last_file" ]]; }; then
+                    sort_normal=1
+                fi
+                last_ns=$submitted_ns
+                last_file=$file
+                normal+=("$submitted_ns $file") ;;
             *) "$report_error" "defer dispatch: priority metadata unavailable for $file"; return 1 ;;
         esac
     done
@@ -306,5 +321,10 @@ scheduler_order_pending_tasks() {
             "${boosted[@]}" "${SCHEDULER_ORDERED_TASKS[@]:SCHEDULER_EMERGENCY_COUNT}")
         SCHEDULER_PRIORITY_COUNT=$((SCHEDULER_PRIORITY_COUNT + SCHEDULER_BOOST_COUNT))
     fi
-    SCHEDULER_ORDERED_TASKS+=("${normal[@]}")
+    if (( order_by_time && sort_normal )); then
+        local count=${#normal[@]}
+        mapfile -d '' -t normal < <(printf '%s\0' "${normal[@]}" | LC_ALL=C sort -z -k1,1n -k2)
+        (( ${#normal[@]} == count )) || return 1
+    fi
+    SCHEDULER_ORDERED_TASKS+=("${normal[@]#* }")
 }

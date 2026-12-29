@@ -16,6 +16,11 @@ import tempfile
 import time
 import uuid
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from task_ids import RECORD
+
 SCHEMA = 1
 MAX_BYTES = 256 * 1024
 MAX_DEVICES = 256
@@ -94,7 +99,7 @@ def queue_records(state):
         signatures[directory] = signature(directory)
         records[kind] = {}
         for path in sorted(directory.iterdir()):
-            if not path.name.startswith('task_') or path.name.endswith('.env'):
+            if not RECORD.fullmatch(path.name):
                 continue
             signatures[path] = signature(path)
             values = {}

@@ -221,6 +221,8 @@ if (( EUID == 0 )) && command -v setpriv >/dev/null && id nobody >/dev/null 2>&1
     # Run the public client without access to the private source checkout.
     chmod 755 "$TEST_ROOT"
     cp "$REPO_DIR/task-submit.sh" "$daemon_root/client.sh"
+    mkdir -p "$daemon_root/schedulers"
+    cp "$REPO_DIR/schedulers/_task_ids.sh" "$daemon_root/schedulers/"
     TASKQUEUE_CONF="$daemon_config" setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups \
         bash "$daemon_root/client.sh" --kill "$daemon_kill_id" > "$TEST_ROOT/foreign-kill.out"
     grep -Fq "已取消 (pending): $daemon_kill_id" "$TEST_ROOT/foreign-kill.out"

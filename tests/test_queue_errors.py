@@ -207,10 +207,22 @@ exit "$CHMOD_RESULT"
         self.assertNotIn("提交被限流", err)
         self.assertFalse(any(self.pending.iterdir()))
 
-    def test_missing_client_component_reports_installation_and_log(self):
+    def install_client(self):
         self.cli = self.root / "app/task-submit"
         self.cli.parent.mkdir()
         shutil.copyfile(REPO / "task-submit.sh", self.cli)
+        schedulers = self.cli.parent / "schedulers"
+        schedulers.mkdir()
+        shutil.copy(REPO / "schedulers/_task_ids.sh", schedulers)
+
+    def test_missing_id_helper_reports_incomplete_installation(self):
+        self.install_client()
+        (self.cli.parent / "schedulers/_task_ids.sh").unlink()
+        self.assertIn("_task_ids.sh", self.fail_cli(*SUBMIT))
+        self.assertFalse(any(self.pending.iterdir()))
+
+    def test_missing_client_component_reports_installation_and_log(self):
+        self.install_client()
         self.policy.touch()
         err = self.fail_cli(*SUBMIT)
         self.assertIn("submit_limits.py", err)
@@ -219,6 +231,9 @@ exit "$CHMOD_RESULT"
         self.assertFalse(any(self.pending.iterdir()))
         shutil.copy(REPO / "submit_limits.py", self.cli.parent)
         self.assertIn("staging_store.py", self.fail_cli(*SUBMIT))
+        shutil.copy(REPO / "staging_store.py", self.cli.parent)
+        self.assertIn("task_ids.py", self.fail_cli(*SUBMIT))
+        self.assertFalse(any(self.pending.iterdir()))
 
     def test_missing_snapshot_during_policy_publish_is_not_a_policy_error(self):
         self.policy.touch()
@@ -231,10 +246,8 @@ exit "$CHMOD_RESULT"
         self.assertNotIn("提交限流配置", result.stderr)
 
     def test_incomplete_upgrade_preserves_original_io_error(self):
-        self.cli = self.root / "app/task-submit"
-        self.cli.parent.mkdir()
-        shutil.copyfile(REPO / "task-submit.sh", self.cli)
-        for module in ("submit_limits.py", "staging.py", "staging_store.py"):
+        self.install_client()
+        for module in ("submit_limits.py", "staging.py", "staging_store.py", "task_ids.py"):
             shutil.copy(REPO / module, self.cli.parent)
         self.policy.write_text("[default]\nenabled = true\n")
         user_dir = self.lock.parent / f"submit-{os.getuid()}"
@@ -251,18 +264,14 @@ exit "$CHMOD_RESULT"
         self.assertIn("queue_errors.py", err)
 
     def test_missing_custom_config_names_the_requested_file(self):
-        self.cli = self.root / "app/task-submit"
-        self.cli.parent.mkdir()
-        shutil.copyfile(REPO / "task-submit.sh", self.cli)
+        self.install_client()
         self.config.unlink()
         err = self.fail_cli(*SUBMIT)
         self.assertIn(str(self.config), err)
         self.assertIn("TASKQUEUE_CONF", err)
 
     def test_service_retry_is_reported_after_queue_timeout(self):
-        self.cli = self.root / "app/task-submit"
-        self.cli.parent.mkdir()
-        shutil.copyfile(REPO / "task-submit.sh", self.cli)
+        self.install_client()
         (self.cli.parent / ".pto-task-activation-retry").touch()
         (self.pending / JOB).touch()
         err = self.fail_cli("--timeout", "1", "--wait", JOB)

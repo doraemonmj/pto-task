@@ -18,14 +18,17 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$days" =~ ^[0-9]+$ ]] || { echo '--days must be a non-negative integer' >&2; exit 2; }
 files=()
-for f in "$STATE_DIR/done"/task_* "$STATE_DIR/archive"/????????/task_* \
-         "$STATE_DIR/running"/task_* "$STATE_DIR/usage"/*.csv; do
-    if [[ ! -f "$f" && "$f" == "$STATE_DIR/done/task_"* ]]; then
+source "$APP_DIR/schedulers/_task_ids.sh"
+for f in "$STATE_DIR/done"/{task_*,$QUEUE_SHORT_GLOB} "$STATE_DIR/archive"/????????/task_* \
+         "$STATE_DIR/archive"/????/$QUEUE_SHORT_GLOB "$STATE_DIR/running"/{task_*,$QUEUE_SHORT_GLOB} "$STATE_DIR/usage"/*.csv; do
+    if [[ ! -f "$f" && "$f" == "$STATE_DIR/done/"* ]]; then
         id=${f##*/}
-        f="$STATE_DIR/archive/${id:5:8}/$id"
+        day=${id:0:4}
+        [[ "$id" == task_* ]] && day=${id:5:8}
+        f="$STATE_DIR/archive/$day/$id"
     fi
     [[ -f "$f" && ! -L "$f" && -r "$f" ]] || continue
-    [[ "${f##*/}" != task_*.* || "$f" == "$STATE_DIR/usage/"*.csv ]] || continue
+    [[ "${f##*/}" != *.* || "$f" == "$STATE_DIR/usage/"*.csv ]] || continue
     [[ "$f" != *$'\n'* ]] && files+=("$f")
 done
 if [[ ${#files[@]} -eq 0 ]]; then
@@ -62,7 +65,7 @@ BEGIN {
     rc=(getline < path)
     if (rc<0) {
       close(path)
-      path=state "/archive/" substr(id,6,8) "/" id
+      path=state "/archive/" (id ~ /^task_/ ? substr(id,6,8) : substr(id,1,4)) "/" id
       rc=(getline < path)
     }
     if (rc<=0) { close(path); continue }

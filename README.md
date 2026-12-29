@@ -101,6 +101,14 @@ pto-task --stats --days 7
 task-submit --devices status
 ```
 
+New task IDs have 13 characters, for example `1229_a7f3c92b`. The local
+month and day precede four hex digits from the allocator PID and four random
+hex digits. Ordinary jobs, staging parents and device children each get
+their own ID. Copy the full ID from submission, `--list` or `--find` into
+`--kill`, `--log`, `--wait` or `--status`. Existing `task_...` IDs remain valid.
+Use the submission timestamp for the year and `--list` for queue order.
+IDs can be reused after records expire.
+
 `pypto-setup` reports the configured locations of shared pypto development
 components and whether each path exists. To load those paths into the current
 shell, use:
@@ -371,8 +379,9 @@ seven days. `sudo task-submit --clean --days N` overrides it for one run.
 Zero removes all eligible completed tasks immediately.
 
 Cleanup moves previous days’ completed results and logs to
-`state/archive/YYYYMMDD/` on the same filesystem. The task ID determines the
-directory. Retention uses the publication time of the final result in 24-hour
+`state/archive/MMDD/` for new IDs and `state/archive/YYYYMMDD/` for legacy IDs
+on the same filesystem. The date in the ID determines the directory.
+Retention uses the publication time of the final result in 24-hour
 intervals, including for jobs that cross midnight. A staged job stays together
 until its parent finishes. Expiration removes matching logs, results and empty
 day directories. Pending and running work stays in place. Failed accounting

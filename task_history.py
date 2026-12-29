@@ -1,6 +1,6 @@
 """Daily task history, with no index or additional record format.
 
-The ID date is a stable lookup key even across midnight. Age is always the
+The ID date stays stable across midnight and year changes. Age always uses
 publication mtime of the final result, never the submission date or log age.
 """
 
@@ -16,11 +16,11 @@ import stat
 import sys
 import time
 
-from staging_store import ID, read
+from staging_store import read
+from task_ids import ID, RECORD, archive_key
 
-# Legacy installs and offline imports may contain pre-ID result names.
-RECORD = re.compile(r"task_[A-Za-z0-9_-]+")
-DAY = re.compile(r"[0-9]{8}")
+# Don't sweep unrelated four-digit directories such as archive/2026.
+DAY = re.compile(r"[0-9]{8}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])")
 
 
 def recent(store):
@@ -161,7 +161,7 @@ class Cleanup:
     def process(self, path, parent=False):
         s = self.store
         task = path.name.removesuffix(".parent")
-        if path.parent not in (s.history, s.done) and path.parent.name != task[5:13]:
+        if path.parent not in (s.history, s.done) and path.parent.name != archive_key(task):
             raise ValueError("misplaced history record")
         info = regular(path)
         if info is None:
@@ -249,9 +249,11 @@ class Cleanup:
 
     def orphan(self, path):
         task = path.stem
+        if not ID.fullmatch(task):
+            return
         s = self.store
         info = regular(path)
-        if not ID.fullmatch(task) or info is None or info.st_mtime >= self.cutoff:
+        if info is None or info.st_mtime >= self.cutoff:
             return
         if (
             self.busy(task)
@@ -277,14 +279,16 @@ class Cleanup:
         directory(self.root, create=True)
         # The reverse link may be absent during recovery. Consult parent
         # records before handling any child as an ordinary job or orphan.
-        for path in s.active.glob("task_*"):
+        for path in s.active.glob("*"):
+            if not ID.fullmatch(path.name):
+                continue
             try:
                 job = s.active_job(path.name)
             except FileNotFoundError:
                 continue  # Atomically transferred to history.
             if job["child"]:
                 self.protected_children.add(job["child"])
-        for path in s.history.glob("task_*"):
+        for path in s.history.glob("*"):
             if ID.fullmatch(path.name):
                 self.attempt(self.protect_child, path)
         # Iterate directory snapshots so renames cannot skip entries. Archive
@@ -292,8 +296,9 @@ class Cleanup:
         folders = [p for p in self.root.iterdir() if DAY.fullmatch(p.name)]
         for folder in folders:
             directory(folder)
-            for path in folder.glob("task_*.parent"):
-                self.attempt(self.protect_child, path)
+            for path in folder.glob("*.parent"):
+                if ID.fullmatch(path.stem):
+                    self.attempt(self.protect_child, path)
         for folder in folders:
             for path in list(folder.iterdir()):
                 if ID.fullmatch(path.name) or (
@@ -303,10 +308,10 @@ class Cleanup:
                 elif path.suffix == ".log":
                     self.attempt(self.orphan, path)
         for folder in (s.done, s.history):
-            for path in list(folder.glob("task_*")):
+            for path in list(folder.glob("*")):
                 if RECORD.fullmatch(path.name):
                     self.attempt(self.process, path, folder == s.history)
-        for path in s.logs.glob("task_*.log"):
+        for path in s.logs.glob("*.log"):
             self.attempt(self.orphan, path)
         for folder in self.root.iterdir():
             if DAY.fullmatch(folder.name) and not any(folder.iterdir()):

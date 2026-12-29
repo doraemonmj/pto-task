@@ -15,6 +15,10 @@ import sys
 import urllib.request
 from zoneinfo import ZoneInfo
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from task_ids import RECORD
 
 ISO = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d')
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,10 +80,11 @@ def collect(db, state_dir, last_output=None, retention_days=30, now=None):
     now = datetime.now().timestamp() if now is None else now
     cutoff = now - retention_days * 86400
     tasks = sessions = 0
-    current = (state_dir / 'done').glob('task_*')
-    archived = (state_dir / 'archive').glob('????????/task_*')
+    current = (state_dir / 'done').glob('*')
+    archive = state_dir / 'archive'
+    archived = chain(archive.glob('????????/task_*'), archive.glob('????/????_????????'))
     for path in chain(current, archived):
-        if path.suffix or path.is_symlink() or not path.is_file():
+        if not RECORD.fullmatch(path.name) or path.is_symlink() or not path.is_file():
             continue
         fields = {}
         try:
