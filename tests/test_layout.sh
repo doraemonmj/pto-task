@@ -95,7 +95,7 @@ if grep -q '^Alias[[:space:]]*=' "$INSTALL_ROOT/app/pto-task.service"; then
 fi
 grep -Fq "$BIN_DIR/task-submit --clean" "$INSTALL_ROOT/app/pto-task-clean.cron"
 grep -Fqx "BIN_DIR=$BIN_DIR" "$INSTALL_ROOT/app/.pto-task-install-options"
-grep -Fqx 'INSTALL_ENABLE_AUTO_UPDATE=true' "$INSTALL_ROOT/app/.pto-task-install-options"
+grep -Fqx 'INSTALL_ENABLE_AUTO_UPDATE=false' "$INSTALL_ROOT/app/.pto-task-install-options"
 [[ -f "$INSTALL_ROOT/app/pto-task-usage-sampler.service" && -f "$INSTALL_ROOT/app/pto-task-usage-sampler.timer" ]]
 [[ -x "$INSTALL_ROOT/app/pto-task-repo-update-deploy" ]]
 [[ -x "$INSTALL_ROOT/app/lib/repo-auto-update/updater.sh" ]]

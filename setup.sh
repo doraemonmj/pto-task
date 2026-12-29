@@ -8,7 +8,7 @@ TOOL_NAME="pto-task"
 INIT_CONFIG=true
 BIN_DIR="/usr/local/bin"
 SBIN_DIR="/usr/local/sbin"
-ENABLE_AUTO_UPDATE=true
+ENABLE_AUTO_UPDATE=false
 MAX_CONCURRENT_OVERRIDE=""
 MAX_TIME_HARD_CAP_OVERRIDE=""
 AVAILABLE_DEVICES_OVERRIDE=""
@@ -25,8 +25,9 @@ Install program files below DIR/pto-task/app (default: /home/pypto-tools) and
 create config/taskqueue.conf when it is missing. Existing configuration and
 queue state are preserved unless a configuration option below is explicitly
 passed. The installer never starts the main daemon.
-The repository-controlled automatic update timer is enabled by default for
-root installations. Use --disable-auto-update to opt out.
+Automatic updates are off by default. Pass --enable-auto-update on each
+manual installation or upgrade to poll the configured branch (default: main).
+Deployment also requires enabled=true in the repository rollout manifest.
 
   --tools-root DIR             Installation parent directory
   --no-init-config             Do not create a missing configuration
@@ -37,8 +38,8 @@ root installations. Use --disable-auto-update to opt out.
   --ptoas-base DIR             Root containing installed PTOAS versions
   --interactive-config        Prompt for first-install host settings
   --non-interactive           Never prompt; use options/detected defaults
-  --enable-auto-update        Enable main-repository rollout control
-  --disable-auto-update       Disable repository-controlled automatic updates
+  --enable-auto-update        Enable scheduled repository checks on this host
+  --disable-auto-update       Disable automatic updates (default)
 EOF
 }
 
@@ -776,7 +777,9 @@ if [[ -f "$CONFIG_FILE" && "$(id -u)" -eq 0 ]]; then
         ln -sfn "$APP_DIR/pto-task-auto-update.service" /etc/systemd/system/pto-task-auto-update.service
         ln -sfn "$APP_DIR/pto-task-auto-update.timer" /etc/systemd/system/pto-task-auto-update.timer
     else
-        systemctl disable --now pto-task-auto-update.timer >/dev/null 2>&1 || true
+        # Stop the timer before disabling it removes its external unit link.
+        systemctl stop pto-task-auto-update.timer >/dev/null 2>&1 || true
+        systemctl disable pto-task-auto-update.timer >/dev/null 2>&1 || true
         rm -f /etc/systemd/system/pto-task-auto-update.service /etc/systemd/system/pto-task-auto-update.timer
     fi
     # Retire unit names from the short-lived dual-updater implementation.
@@ -843,6 +846,12 @@ if [[ -f "$CONFIG_FILE" && "$(id -u)" -eq 0 ]]; then
         fi
         services_started=true
         printf 'Automatic update timer enabled.\n'
+    elif systemctl is-active --quiet pto-task-auto-update.timer ||
+         systemctl is-enabled --quiet pto-task-auto-update.timer; then
+        echo 'error: automatic-update timer is still active or enabled' >&2
+        exit 1
+    else
+        printf 'Automatic update timer disabled.\n'
     fi
     case "$usage_sampling_enabled" in
         1|true|TRUE|yes|YES|on|ON)

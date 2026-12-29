@@ -687,41 +687,43 @@ Git and deployed installations.
 
 ## Automatic updates
 
-There is one automatic-update channel: the main repository explicitly selects
-an exact commit through `update/rollout.json`. Servers never treat branch HEAD
-as an implicit deployment target. The polling timer is enabled by default for a
-root installation with initialized configuration. To opt out:
+Automatic updates are **off by default** on both the host and the repository.
+To enable scheduled checks on one host, run
 
 ```bash
-sudo bash deploy.sh --disable-auto-update
+sudo bash deploy.sh --enable-auto-update
 ```
 
-Pass `--disable-auto-update` on later manual deployments too because the default
-is enabled. The committed manifest defaults to the armed-but-idle state:
-`enabled: true`, empty `target`, and `sequence: 0`. Servers keep polling but do
-nothing until the main repository supplies a full commit ID and a positive,
-increasing sequence. Reused or decreasing sequences are rejected; moving to an
-older installed commit additionally requires `allow_rollback: true`.
+Repeat the flag on manual upgrades to keep polling enabled. Running
+`sudo bash deploy.sh` without the flag or with `--disable-auto-update` disables
+the timer. Scheduled upgrades preserve the host's opt-in.
 
-The rollout timer checks daily at 03:37 `Asia/Shanghai` with up to 20 minutes
-of randomized delay. It fetches the exact target, verifies it as the
-unprivileged account configured in
-`config/repo-auto-update.env` (default `daemon`), pauses dispatch, and installs the target while
-jobs run and users can submit. If the active daemon or the target lacks live
-reload support, the updater blocks submissions and waits up to two hours for
-pending and running tasks to finish before activation. Failed activation remains retryable; a daemon
-that was intentionally inactive is not started. Local configuration, queue
-state, logs, and rollout state are preserved. Repository fetches use root by
-default; hosts that require a local egress proxy can set
-`REPO_AUTO_UPDATE_FETCH_USER` and
-`REPO_AUTO_UPDATE_FETCH_ALL_PROXY` in that same configuration file.
+The timer checks daily at 03:37 `Asia/Shanghai` with up to 20 minutes of
+random delay. Each check fetches the configured branch (default `main`) and
+reads `update/rollout.json` from that snapshot. The shipped manifest sets
+`enabled` to `false`, so even hosts with polling enabled skip deployment.
+To resume rollout on those hosts, maintainers set `enabled` to `true`.
+With `track_branch: true` and an empty `target`, the updater verifies and
+installs that snapshot's exact commit. Later pushes are picked up on the
+next check. Unchanged commits are skipped. Only fast-forward updates are
+accepted. Routine merges need no manifest edit. The installer rechecks the
+local revision under lock to avoid overwriting a newer manual deployment
+during verification.
 
-Recommended release order:
+For a fixed release, set `track_branch` to `false`,
+set `target` to a full commit ID on the configured branch and increase
+`sequence`. Rolling back also requires `allow_rollback: true`. Older updaters
+see the empty target and wait. Upgrade them manually once with the opt-in
+flag to start following the branch.
 
-1. Merge and test the application change on `main`; record its full commit ID.
-2. Commit only the rollout manifest with that target and a higher sequence.
-3. Observe deployed revisions under `<tools-root>/pto-task/update/`; stop the
-   rollout by clearing `target` or setting `enabled` to `false` if needed.
+Candidate tests run as the user configured in `config/repo-auto-update.env`
+(default `daemon`). With live reload, dispatch pauses briefly while jobs keep
+running and users can still submit. Legacy upgrades block submissions and
+wait up to two hours for pending and running tasks to finish. Failed activation
+can be retried. An inactive daemon stays inactive. Local configuration, queue
+state, logs and rollout state are preserved. Fetches use root by default.
+For a local egress proxy, configure `REPO_AUTO_UPDATE_FETCH_USER` and
+`REPO_AUTO_UPDATE_FETCH_ALL_PROXY` in the same file.
 
 Repository polling, manifest validation, ancestry checks, rollback control,
 locking, and sequence markers live in the reusable

@@ -182,6 +182,14 @@ fi
 installed_revision="$(cat "$APP_DIR/.pto-task-release" 2>/dev/null || true)"
 update_required=false
 if [[ "$remote_revision" != "$installed_revision" ]]; then
+    # A manual deployment can advance the application while verification is
+    # running, without changing the poller's installed-revision marker.
+    if [[ "$installed_revision" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&
+          "${REPO_AUTO_UPDATE_ALLOW_ROLLBACK:-false}" != true ]] &&
+       ! git -C "$checkout_repo" merge-base --is-ancestor "$installed_revision" "$remote_revision"; then
+        log 'update aborted: candidate does not advance the installed application'
+        exit 1
+    fi
     update_required=true
     log "update available: installed=$(short_revision "${installed_revision:-unknown}") remote=$(short_revision "$remote_revision")"
 fi
@@ -205,7 +213,7 @@ done
 
 BIN_DIR=/usr/local/bin
 SBIN_DIR=/usr/local/sbin
-INSTALL_ENABLE_AUTO_UPDATE=true
+INSTALL_ENABLE_AUTO_UPDATE=false
 if [[ -f "$APP_DIR/.pto-task-install-options" ]]; then
     source "$APP_DIR/.pto-task-install-options"
 fi

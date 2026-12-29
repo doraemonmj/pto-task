@@ -39,6 +39,7 @@ bash tests/test_auto_update_retry.sh
 bash tests/test_deploy_upgrade_guard.sh
 bash tests/test_inplace_upgrade.sh
 bash tests/test_repo_auto_update_adapter.sh
+bash tests/test_repo_auto_update_branch.sh
 bash tests/test_repo_auto_update_layout.sh
 bash tests/test_pypto_setup.sh
 
