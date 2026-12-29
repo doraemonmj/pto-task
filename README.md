@@ -176,6 +176,21 @@ preserved unchanged. A non-empty exported `PTOAS_ROOT` also takes precedence
 over a conflicting `--ptoas` option, leaving both `PTOAS_ROOT` and `PATH`
 unchanged for that task.
 
+### Submission and update errors
+
+Diagnostics go to stderr. Detached submissions still print only a task ID to
+stdout on success. A client waiting for the update lock resumes automatically.
+If the lock could not be opened, the task was never submitted. Check the path
+and the system error. A read-only mount, insufficient permissions and a full
+filesystem require different fixes. If only a sandbox fails, check its write
+authorization. After a failed cancellation, check `task-submit --status <task-id>`
+before resubmitting.
+
+Administrators can check `task-submit --version`, the `pto-task.service` journal
+and `taskqueue.log` in the configured log directory. For automatic updates, also
+check the `pto-task-auto-update.service` journal and `auto-update.log`. See the
+[troubleshooting guide](GUIDE_ZH.md#提交与更新排错).
+
 ### Request an A5 AI Core frequency
 
 Omit `--freq` for normal operation. For a clock-specific experiment, check

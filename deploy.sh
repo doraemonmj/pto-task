@@ -47,15 +47,24 @@ start_upgrade_guard() {
     if live_pid=$(live_scheduler_pid); then
         # Compatible upgrades coexist with submitting clients. The second
         # lock serializes installers and waits for any in-flight dispatch.
-        flock -s -w 60 "$reservation_fd"
+        flock -s -w 60 "$reservation_fd" || {
+            echo "error: failed to acquire shared update lock: $reservation_lock" >&2
+            exit 1
+        }
         exec {dispatch_fd}<"$state_dir/running/.dispatch-lock.env"
-        flock -x -w 60 "$dispatch_fd"
-        lock_scheduler_install "$state_dir/running"
+        flock -x -w 60 "$dispatch_fd" || {
+            echo "error: failed to acquire dispatch lock: $state_dir/running/.dispatch-lock.env" >&2
+            exit 1
+        }
+        lock_scheduler_install "$state_dir/running" || {
+            echo "error: failed to prepare scheduler reload in $state_dir/running" >&2
+            exit 1
+        }
         upgrade_guard_active=true
         return
     fi
     if ! flock -x -w 60 "$reservation_fd"; then
-        echo 'error: could not take the update reservation lock; another update may be running' >&2
+        echo "error: failed to acquire exclusive update lock, check active submissions and deployments: $reservation_lock" >&2
         exit 1
     fi
     # No new submissions can arrive. Inspect pending FIRST: a legacy daemon
@@ -111,7 +120,10 @@ if [[ "$daemon_was_active" == true && "$upgrade_guard_active" == false ]]; then
 fi
 
 if [[ -n "$live_pid" ]]; then
-    reload_installed_scheduler "$state_dir/running" "$live_pid"
+    reload_installed_scheduler "$state_dir/running" "$live_pid" || {
+        echo "error: scheduler reload failed, check journalctl -u pto-task.service and $state_dir/running" >&2
+        exit 1
+    }
 elif [[ "$daemon_was_active" == true ]]; then
     echo 'Restarting pto-task.service to activate the updated daemon...'
     # On the first migration the active process may still belong to the old
