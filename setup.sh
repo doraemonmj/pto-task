@@ -467,6 +467,7 @@ for policy in "$SUBMIT_LIMITS_FILE" "$CONFIG_DIR/aic-frequencies.conf"; do
     chmod 0644 "$policy"
 done
 
+install_app_file "$SCRIPT_DIR/queue_errors.py" "$APP_DIR/queue_errors.py" 644
 install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
 # Install dependencies before replacing the isolated Python entry points.
 for module in task_staging staging_store task_history staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do

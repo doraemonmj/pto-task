@@ -26,6 +26,7 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 [[ "$(readlink -f "$BIN_DIR/pypto-setup")" == "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -x "$INSTALL_ROOT/app/task-submit" ]]
 [[ -f "$INSTALL_ROOT/app/monitor.py" ]]
+[[ -f "$INSTALL_ROOT/app/queue_errors.py" ]]
 for module in task_staging staging_store staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do
     [[ -f "$INSTALL_ROOT/app/$module.py" ]]
 done

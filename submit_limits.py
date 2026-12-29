@@ -179,7 +179,12 @@ def user_lock(state, uid):
         info = os.fstat(fd)
         if info.st_uid != uid or info.st_mode & 0o077:
             raise PermissionError(f"限流目录属主或权限异常：{directory}")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            # flock(2) receives a descriptor, so the OS supplies no path.
+            exc.filename = str(directory)
+            raise
         yield directory
     finally:
         os.close(fd)
@@ -229,6 +234,24 @@ if __name__ == "__main__":
     except LimitExceeded as exc:
         print(f"提交被限流：{exc}", file=sys.stderr)
         sys.exit(75)
-    except (OSError, ValueError, KeyError) as exc:
+    except OSError as exc:
+        if not exc.filename:
+            # Includes explicit ownership checks without a system errno.
+            sys.exit(f"提交限流配置或状态异常：{exc}")
+        path = Path(exc.filename)
+        if path == Path(sys.argv[2]):
+            action = "无法读取提交限流配置"
+        elif sys.argv[1] == "submit" and Path(sys.argv[3]) / "locks" in path.parents:
+            action = "无法访问用户限流状态"
+        elif exc.filename2:
+            action = "无法发布环境快照" if path.name.endswith(".env.tmp") else "无法发布任务文件"
+        else:
+            action = "无法访问队列状态"
+        try:
+            from queue_errors import describe
+        except ImportError:
+            sys.exit(f"错误: {action}，{exc}。请管理员检查 queue_errors.py 是否安装完整。")
+        sys.exit(describe(action, exc))
+    except (ValueError, KeyError) as exc:
         print(f"提交限流配置或状态异常：{exc}", file=sys.stderr)
         sys.exit(1)

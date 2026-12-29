@@ -89,9 +89,23 @@ STAGE_REQUEST=false
 NO_DEVICE_REQUEST=false
 STAGE_DIR="$STATE_DIR/staging"
 
+install_error() {
+    echo "错误: $1" >&2
+    echo "请管理员核对 task-submit --version 和安装文件。若近期更新过，请检查 $LOGS_DIR/auto-update.log。" >&2
+    return 1
+}
+
+client_python() {
+    local file
+    for file in "$SCRIPT_DIR/$1" "$SCRIPT_DIR/staging_store.py"; do
+        [[ -r "$file" && -f "$file" ]] || { install_error "无法读取 $file"; return 1; }
+    done
+    command -p -v python3 || install_error "找不到系统 python3"
+}
+
 stage_cli() {
     local python
-    python=$(command -p -v python3) || return 1
+    python=$(client_python staging.py) || return 1
     if [[ "$1" == wait ]]; then
         exec "$python" -I -B "$SCRIPT_DIR/staging.py" "$STATE_DIR" "$LOGS_DIR" "$@"
     fi
@@ -1470,7 +1484,7 @@ resolve_ptoas() {
 run_submit_limits() {
     local action=$1 python
     shift
-    python=$(command -p -v python3) || python=python3
+    python=$(client_python submit_limits.py) || return 1
     "$python" -I -B "$SCRIPT_DIR/submit_limits.py" "$action" "$SUBMIT_LIMITS_FILE" "$@"
 }
 
@@ -1495,11 +1509,53 @@ init_ci_client() {
     [[ "$CI_CLIENT_START_TICKS" =~ ^[0-9]+$ && -n "$CI_CLIENT_BOOT_ID" ]]
 }
 
+# Keep the native error on stderr. No extra probes or processes on success.
+queue_write_error() {
+    printf '%s错误: %s（%s）%s\n' "$C_RED" "$1" "$2" "$C_RESET" >&2
+    if [[ ! -r "$CONF_FILE" && -n "${TASKQUEUE_CONF:-}" ]]; then
+        install_error "无法读取队列配置 $CONF_FILE，请核对 TASKQUEUE_CONF"
+    elif [[ -z "${TASKQUEUE_CONF:-}" && -f "$SCRIPT_DIR/.pto-task-release" && ! -r "$SCRIPT_DIR/../config/taskqueue.conf" ]]; then
+        install_error "无法读取队列配置 $SCRIPT_DIR/../config/taskqueue.conf"
+    elif [[ -r "$SCRIPT_DIR/queue_errors.py" ]] && command -p -v python3 >/dev/null; then
+        command -p python3 -I -B -S "$SCRIPT_DIR/queue_errors.py" "$2"
+    else
+        install_error "诊断组件不可用，请检查系统 python3 和 $SCRIPT_DIR/queue_errors.py"
+    fi
+    return 1
+}
+
+# Only an actual lock conflict merits a wait notice. Continue waiting with the
+# original shared lock semantics, without polling or a background process.
+wait_update_lock() {
+    local busy=42
+    flock -s -w 1 -E "$busy" 8 && return 0
+    if [[ $? == "$busy" ]]; then
+        echo "正在等待更新协调锁，任务尚未提交，请勿重复提交。释放后将自动继续。" >&2
+        echo "若长时间无响应，请管理员检查 $UPDATE_LOCK 的持有进程及 $LOGS_DIR/auto-update.log。" >&2
+        flock -s 8 && return 0
+    fi
+    echo "错误: 无法获取更新协调锁，任务未提交（$UPDATE_LOCK）。请管理员检查 flock 和文件系统锁支持。" >&2
+    return 1
+}
+
 # First request wins: retries must not refresh the SIGKILL grace deadline.
 request_task_cancel() {
-    local task_id="$1" reason="$2"
-    printf 'CANCEL_REASON=%s\n' "$reason" | dd of="$KILL_DIR/$task_id" conv=excl status=none 2>/dev/null ||
-        [[ -f "$KILL_DIR/$task_id" ]]
+    local task_id="$1" reason="$2" marker="$KILL_DIR/$1" detail
+    if [[ -n "$reason" ]]; then
+        detail=$(printf 'CANCEL_REASON=%s\n' "$reason" | dd of="$marker" conv=excl status=none 2>&1) && return 0
+    else
+        detail=$(dd of="$marker" count=0 conv=excl status=none </dev/null 2>&1) && return 0
+    fi
+    [[ -f "$marker" ]] && return 0
+    printf '%s\n' "$detail" >&2
+    queue_write_error "无法发送终止请求: $task_id，任务可能仍在执行" "$marker"
+}
+
+# Called only inside submit_task's subshell, before the task is visible.
+submit_write_failed() {
+    queue_write_error "$1，任务未提交" "$2"
+    rm -f -- "${unpublished[@]}"
+    exit 1
 }
 
 # 提交任务
@@ -1509,10 +1565,10 @@ submit_task() {
     # Submissions share this lock; the updater takes it exclusively from its
     # final idle check through installation.
     exec 8>"$UPDATE_LOCK" || {
-        echo "${C_RED}错误: 无法打开更新协调锁${C_RESET}" >&2
+        queue_write_error "无法打开更新协调锁，任务未提交" "$UPDATE_LOCK"
         exit 1
     }
-    flock -s 8 || exit 1
+    wait_update_lock || exit 1
     check_maintenance >&2
 
     # 危险命令在提交侧拦截
@@ -1551,6 +1607,7 @@ submit_task() {
     local task_file="$PENDING_DIR/$queue_id"
     local task_file_tmp="$PENDING_DIR/.${task_id}.task.tmp"
     local env_snapshot="$PENDING_DIR/.${task_id}.env.tmp"
+    local -a unpublished=("$task_file_tmp")
 
     cat > "$task_file_tmp" <<EOF
 SUBMIT_USER=$(whoami)
@@ -1577,32 +1634,33 @@ MAX_TIME=$MAX_TIME
 INTERACTIVE=$([[ "$INTERACTIVE" == "true" ]] && echo 1 || echo 0)
 EOF
     if [[ $? -ne 0 ]]; then
-        echo "${C_RED}错误: 无法写入任务文件${C_RESET}" >&2
-        exit 1
+        submit_write_failed "无法写入任务文件" "$task_file_tmp"
     fi
     if [[ "$STAGE_REQUEST" == true ]]; then
         local submitted boot
         read -r submitted _ < /proc/uptime
         read -r boot < /proc/sys/kernel/random/boot_id
         printf 'PREPARE=%s\nMEMORY=%s\nMEMORY_TIMEOUT=%s\nPREPARE_TIMEOUT=%s\nQUEUE_TIMEOUT=%s\nSTAGE_SUBMITTED=%s\nSTAGE_BOOT=%s\n' \
-            "$STAGE_PREPARE" "$STAGE_MEMORY" "$MEMORY_TIMEOUT" "$PREPARE_TIMEOUT" "$TIMEOUT" "$submitted" "$boot" >> "$task_file_tmp" || exit 1
+            "$STAGE_PREPARE" "$STAGE_MEMORY" "$MEMORY_TIMEOUT" "$PREPARE_TIMEOUT" "$TIMEOUT" "$submitted" "$boot" >> "$task_file_tmp" ||
+            submit_write_failed "无法写入分阶段任务信息" "$task_file_tmp"
     fi
     if [[ -n "$CI_CLIENT_PID" ]]; then
         printf 'CI_CLIENT_BOUND=1\nCI_CLIENT_PID=%s\nCI_CLIENT_START_TICKS=%s\nCI_CLIENT_BOOT_ID=%s\n' \
-            "$CI_CLIENT_PID" "$CI_CLIENT_START_TICKS" "$CI_CLIENT_BOOT_ID" >> "$task_file_tmp" || exit 1
+            "$CI_CLIENT_PID" "$CI_CLIENT_START_TICKS" "$CI_CLIENT_BOOT_ID" >> "$task_file_tmp" ||
+            submit_write_failed "无法写入 CI 客户端信息" "$task_file_tmp"
     fi
     # 任务元数据需要被所有队列用户读取（例如 task-submit --list），不能继承
     # 提交用户可能设置的严格 umask。
-    chmod 644 "$task_file_tmp" || {
-        rm -f "$task_file_tmp"
-        echo "${C_RED}错误: 无法设置任务文件权限${C_RESET}" >&2
-        exit 1
-    }
+    chmod 644 "$task_file_tmp" || submit_write_failed "无法设置任务文件权限" "$task_file_tmp"
 
     # 自动快照用户完整环境（黑名单过滤危险/无意义变量）
     # 环境快照可能含敏感信息，始终以 600 创建，不能依赖提交用户的 umask。
     (
+        set -o pipefail
         umask 077
+        set -o noclobber
+        # Only clean up a snapshot this submission actually created.
+        exec > "$env_snapshot" || exit 1
         env -0 | while IFS= read -r -d '' line; do
             local key="${line%%=*}"
             case "$key" in
@@ -1611,9 +1669,10 @@ EOF
                 LD_PRELOAD|TASKQUEUE_INSIDE) continue ;;
                 ASCEND_RT_VISIBLE_DEVICES) continue ;;  # 由 auto 分配管理，不透传用户侧设置
             esac
-            printf '%s\0' "$line"
-        done > "$env_snapshot"
-    )
+            printf '%s\0' "$line" || exit 1
+        done || { rm -f -- "$env_snapshot"; exit 1; }
+    ) || submit_write_failed "无法保存环境快照" "$env_snapshot"
+    unpublished+=("$env_snapshot")
 
     # 来源1: TASKQUEUE_ENV_VARS_FILE（每行一个变量名）。不默认读取用户
     # home 下的文件，避免运行依赖于某个账户的 HOME 布局。
@@ -1623,7 +1682,8 @@ EOF
             [[ -z "$varname" || "$varname" == \#* ]] && continue
             varname="${varname%%[[:space:]]*}"
             if [[ -n "${!varname+x}" ]]; then
-                printf '%s=%s\0' "$varname" "${!varname}" >> "$env_snapshot"
+                printf '%s=%s\0' "$varname" "${!varname}" >> "$env_snapshot" ||
+                    submit_write_failed "无法追加环境快照" "$env_snapshot"
             fi
         done < "$env_vars_file"
     fi
@@ -1631,10 +1691,12 @@ EOF
     # 来源2: --env 参数（支持 VAR 和 VAR=VAL）
     for entry in "${EXTRA_ENVS[@]}"; do
         if [[ "$entry" == *=* ]]; then
-            printf '%s\0' "$entry" >> "$env_snapshot"
+            printf '%s\0' "$entry" >> "$env_snapshot" ||
+                submit_write_failed "无法追加环境快照" "$env_snapshot"
         else
             if [[ -n "${!entry+x}" ]]; then
-                printf '%s=%s\0' "$entry" "${!entry}" >> "$env_snapshot"
+                printf '%s=%s\0' "$entry" "${!entry}" >> "$env_snapshot" ||
+                    submit_write_failed "无法追加环境快照" "$env_snapshot"
             else
                 echo "${C_YELLOW}警告: 环境变量 $entry 未定义，已跳过${C_RESET}" >&2
             fi
@@ -1655,7 +1717,8 @@ EOF
                 local val="${line#*=}"
                 val="${val#\"}" ; val="${val%\"}"
                 val="${val#\'}" ; val="${val%\'}"
-                printf '%s=%s\0' "$key" "$val" >> "$env_snapshot"
+                printf '%s=%s\0' "$key" "$val" >> "$env_snapshot" ||
+                    submit_write_failed "无法追加环境快照" "$env_snapshot"
             fi
         done < "$envfile"
     done
@@ -1668,10 +1731,11 @@ EOF
             rm -f -- "$env_snapshot" "$task_file_tmp"
             return "$rc"
         }
-    elif ! mv "$env_snapshot" "$PENDING_DIR/${queue_id}.env" || ! mv "$task_file_tmp" "$task_file"; then
-        rm -f "$env_snapshot" "$task_file_tmp" "$PENDING_DIR/${queue_id}.env"
-        echo "${C_RED}错误: 无法发布任务文件${C_RESET}" >&2
-        exit 1
+    elif ! mv "$env_snapshot" "$PENDING_DIR/${queue_id}.env"; then
+        submit_write_failed "无法发布环境快照" "$PENDING_DIR/${queue_id}.env"
+    elif ! mv "$task_file_tmp" "$task_file"; then
+        rm -f -- "$PENDING_DIR/${queue_id}.env"
+        submit_write_failed "无法发布任务文件" "$task_file"
     fi
 
     echo "$task_id"
@@ -1690,32 +1754,44 @@ open_history() {
     for path in "$primary/$id$suffix" "$STATE_DIR/archive/${id:5:8}/$id$suffix"; do
         [[ -f "$path" && ! -L "$path" ]] || continue
         if { exec {history_fd}<"$path"; } 2>/dev/null; then return 0; fi
+        # A concurrent archive move can remove the first path. Try the
+        # archive before reporting an absent file.
+        if [[ -f "$path" && ! -r "$path" ]]; then
+            echo "错误: 无法读取 $path，请检查当前账号和文件权限。" >&2
+            return 2
+        fi
     done
     return 1
 }
 
 result_code() {
     local history_fd field value
-    open_history "$1" "$DONE_DIR" "" || return 1
+    open_history "$1" "$DONE_DIR" "" || {
+        if [[ $? != 2 ]]; then
+            echo "错误: 无法读取任务 $1 的结果，请检查 $DONE_DIR 和归档目录。" >&2
+        fi
+        return 1
+    }
     while IFS='=' read -r field value; do
         if [[ "$field" == EXIT_CODE ]]; then
+            [[ "$value" =~ ^[0-9]+$ ]] || break
             exec {history_fd}<&-
-            [[ "$value" =~ ^[0-9]+$ ]] || return 1
             printf '%s' "$value"
             return 0
         fi
     done <&"$history_fd"
     exec {history_fd}<&-
+    echo "错误: 任务 $1 的结果缺少有效的 EXIT_CODE。请管理员检查 $LOGS_DIR/taskqueue.log。" >&2
     return 1
 }
 
 print_log() {
     local history_fd rc
-    open_history "$1" "$LOGS_DIR" .log || return 1
+    open_history "$1" "$LOGS_DIR" .log || return $?
     cat <&"$history_fd"
     rc=$?
     exec {history_fd}<&-
-    return "$rc"
+    [[ $rc -eq 0 ]] || return 2
 }
 
 # 查看任务状态
@@ -1743,10 +1819,17 @@ get_status() {
 show_log() {
     local task_id="$1"
     validate_task_id "$task_id"
-    if ! print_log "$task_id"; then
-        echo "${C_DIM}日志不存在（任务可能尚未开始执行）${C_RESET}" >&2
+    print_log "$task_id" || {
+        [[ $? == 2 ]] && exit 1
+        if [[ ! -x "$LOGS_DIR" ]]; then
+            echo "错误: 无法访问日志目录 $LOGS_DIR。请核对 LOGS_DIR 和目录权限。" >&2
+        elif [[ -f "$PENDING_DIR/$task_id" ]]; then
+            echo "任务仍在排队，尚未生成日志: $task_id" >&2
+        else
+            echo "日志不存在: $LOGS_DIR/$task_id.log。请用 task-submit --status $task_id 确认任务状态，历史日志可能已清理。" >&2
+        fi
         exit 1
-    fi
+    }
 }
 
 # Return 2 if this task is no longer pending, 1 for a removal error.
@@ -1755,14 +1838,22 @@ remove_pending_task() (
     [[ -f "$PENDING_DIR/$task_id" ]] || return 2
     { exec 9<"$PENDING_DIR/$task_id"; } 2>/dev/null || {
         [[ -f "$PENDING_DIR/$task_id" ]] || return 2
+        echo "错误: 无法读取排队任务（$PENDING_DIR/$task_id）。请检查文件读取权限。" >&2
         return 1
     }
-    flock -x 9 || return 1
+    flock -x 9 || {
+        echo "错误: 无法锁定排队任务（$PENDING_DIR/$task_id）。请管理员检查文件锁支持。" >&2
+        return 1
+    }
     [[ -f "$PENDING_DIR/$task_id" ]] || return 2
-    rm -f "$PENDING_DIR/$task_id" || return 1
+    rm -f "$PENDING_DIR/$task_id" || {
+        queue_write_error "无法取消排队任务: $task_id" "$PENDING_DIR/$task_id"
+        return 1
+    }
     # Older daemons do not take this lock. Preserve their claimed snapshot.
     [[ ! -f "$RUNNING_DIR/$task_id" && ! -f "$DONE_DIR/$task_id" ]] || return 2
-    rm -f "$PENDING_DIR/${task_id}.env" || return 1
+    rm -f "$PENDING_DIR/${task_id}.env" ||
+        queue_write_error "已移除排队任务，但无法清理环境快照" "$PENDING_DIR/${task_id}.env"
 )
 
 # 等待任务完成，输出日志
@@ -1784,10 +1875,7 @@ wait_task() {
         # Persist before stopping log/stdin helpers: a second signal may kill
         # the client while those helpers are being reaped.
         if ! result_path "$task_id"; then
-            request_task_cancel "$task_id" signal || {
-                echo "错误: 无法写入终止请求: $task_id" >&2
-                exit "$_sig_exit"
-            }
+            request_task_cancel "$task_id" signal || exit "$_sig_exit"
         fi
         [[ -n "$stdin_fwd_pid" ]] && kill "$stdin_fwd_pid" 2>/dev/null && wait "$stdin_fwd_pid" 2>/dev/null
         [[ -n "$tail_pid" ]] && kill "$tail_pid" 2>/dev/null && wait "$tail_pid" 2>/dev/null
@@ -1823,14 +1911,28 @@ wait_task() {
     # daemon 可能在检查截止时间与删除 pending 文件之间完成认领；这种情况下
     # 继续等待执行结果，不把运行中的任务误报为排队超时。
     _wait_queue_timeout() {
-        if ! remove_pending_task "$task_id"; then
+        remove_pending_task "$task_id" || {
+            local rc=$?
             if [[ -f "$RUNNING_DIR/$task_id" ]] || result_path "$task_id"; then return 0; fi
-            echo "${C_RED}错误: 排队超时，但无法取消任务: $task_id${C_RESET}" >&2
+            if [[ -f "$PENDING_DIR/$task_id" ]]; then
+                echo "${C_RED}错误: 排队超时，但无法取消任务: $task_id${C_RESET}" >&2
+            elif [[ $rc == 2 ]]; then
+                echo "排队超时，任务已离开队列，请用 task-submit --status $task_id 核实状态。" >&2
+            fi
             trap - INT TERM HUP
             exit 1
-        fi
+        }
         echo "${C_RED}错误: 排队等待超时 (${TIMEOUT}s)${C_RESET}" >&2
         echo "${C_YELLOW}已取消仍在排队的任务: $task_id（超时前未分配到设备）${C_RESET}" >&2
+        if [[ -f "$SCRIPT_DIR/.pto-task-activation-retry" ]]; then
+            echo "检测到更新后服务重启待重试。请管理员检查 pto-task.service 和 $LOGS_DIR/auto-update.log。" >&2
+        elif [[ -f "$MAINT_FILE" ]]; then
+            echo "队列处于维护模式，可用 task-submit --maintenance status 查看原因。" >&2
+        elif [[ ! -s "$STATE_DIR/task-daemon.pid" ]]; then
+            echo "未找到调度进程记录。请管理员检查 pto-task.service 和 $LOGS_DIR/taskqueue.log。" >&2
+        else
+            echo "可用 task-submit --list 查看队列，或用 --timeout 调整排队时限。" >&2
+        fi
         trap - INT TERM HUP
         exit 1
     }
@@ -1885,7 +1987,10 @@ wait_task() {
             while true; do
                 result_path "$task_id" && break
                 if read -t 1 -r line; then
-                    printf '%s\n' "$line" > "$fifo_path" 2>/dev/null || break
+                    printf '%s\n' "$line" > "$fifo_path" || {
+                        queue_write_error "交互输入转发失败，任务可能仍在执行" "$fifo_path"
+                        break
+                    }
                 fi
             done
         fi
@@ -1925,7 +2030,7 @@ cancel_task() {
     validate_task_id "$task_id"
     if remove_pending_task "$task_id"; then
         echo "${C_GREEN}已取消: $task_id${C_RESET}"
-    elif [[ -f "$PENDING_DIR/$task_id" ]]; then
+    elif [[ $? != 2 ]]; then
         return 1
     elif [[ -f "$RUNNING_DIR/$task_id" ]]; then
         echo "${C_YELLOW}任务正在执行中，使用 --kill 终止${C_RESET}" >&2
@@ -1980,7 +2085,6 @@ kill_task() {
             echo "${C_GREEN}已取消 (pending): $task_id${C_RESET}"
             return 0
         elif [[ $? != 2 ]]; then
-            echo "${C_RED}无法取消排队任务: $task_id${C_RESET}" >&2
             return 1
         fi
     fi
@@ -1996,11 +2100,7 @@ kill_task() {
 
     # A concurrent caller may already own the marker in this sticky directory.
     # O_EXCL creates an empty marker without following or refreshing an existing one.
-    if [[ ! -f "$marker" ]] && ! dd of="$marker" count=0 conv=excl status=none </dev/null 2>/dev/null &&
-       [[ ! -f "$marker" ]]; then
-        echo "${C_RED}无法发送终止请求: $task_id${C_RESET}" >&2
-        return 1
-    fi
+    [[ -f "$marker" ]] || request_task_cancel "$task_id" "" || return 1
     echo "${C_YELLOW}已发送终止请求: $task_id，等待确认...${C_RESET}"
     local w=0
     while [[ $w -lt 5 ]]; do
@@ -2020,7 +2120,7 @@ kill_task() {
         sleep 1
         w=$((w + 1))
     done
-    echo "${C_DIM}任务可能仍在终止中，稍后用 --status 查看${C_RESET}"
+    echo "${C_DIM}尚未确认终止，请用 task-submit --status $task_id 查看。若状态一直未变，请管理员检查 pto-task.service 和 $LOGS_DIR/taskqueue.log。${C_RESET}"
 }
 
 # Only finalized records and their output are eligible. Pending tasks have
@@ -2050,7 +2150,7 @@ check_maintenance() {
         echo "${C_RED}系统维护中，暂停任务提交${C_RESET}"
         [[ -n "$reason" ]] && echo "${C_DIM}原因: $reason${C_RESET}"
         [[ -n "$since" ]]  && echo "${C_DIM}开始: $since${C_RESET}"
-        echo "${C_DIM}维护结束后使用: task-submit --maintenance off${C_RESET}"
+        echo "${C_DIM}任务未提交。可用 task-submit --maintenance status 确认维护结束后再提交。${C_RESET}"
         echo ""
         exit 1
     fi
@@ -2117,9 +2217,8 @@ devices_cmd() {
                 echo "${C_DIM}运行时白名单未设置，无需清除；当前使用 $GLOBAL_AUTO_POOL_SOURCE${C_RESET}"
                 return 0
             fi
-            if ! rm -f "$devices_file" 2>/dev/null; then
-                echo "${C_RED}错误: 无法删除 $devices_file，请使用 sudo${C_RESET}" >&2
-                echo "${C_DIM}  sudo task-submit --devices reset${C_RESET}" >&2
+            if ! rm -f "$devices_file"; then
+                queue_write_error "无法清除运行时设备白名单" "$devices_file"
                 exit 1
             fi
             if notify_daemon_reload; then
@@ -2138,18 +2237,24 @@ devices_cmd() {
                 echo "${C_DIM}示例: task-submit --devices \"2,3,4,5\"${C_RESET}" >&2
                 exit 1
             fi
-            if ! echo "$cleaned" > "$devices_file" 2>/dev/null; then
-                echo "${C_RED}错误: 无法写入 $devices_file，请使用 sudo${C_RESET}" >&2
-                echo "${C_DIM}  sudo task-submit --devices \"$cleaned\"${C_RESET}" >&2
+            if ! echo "$cleaned" > "$devices_file"; then
+                queue_write_error "无法写入运行时设备白名单" "$devices_file"
                 exit 1
             fi
-            chmod 644 "$devices_file" 2>/dev/null
+            # The file has already changed. Preserve the reload notification
+            # even if its mode could not be updated.
+            local mode_rc=0
+            if ! chmod 644 "$devices_file"; then
+                queue_write_error "设备白名单已写入，但无法设置读取权限" "$devices_file"
+                mode_rc=1
+            fi
             if notify_daemon_reload; then
-                echo "${C_GREEN}可用设备白名单已更新: ${cleaned}（daemon 已重新加载）${C_RESET}"
+                echo "${C_GREEN}可用设备白名单已更新: ${cleaned}（已通知调度服务重新加载）${C_RESET}"
             else
                 echo "${C_GREEN}可用设备白名单已更新: ${cleaned}${C_RESET}"
                 echo "${C_YELLOW}警告: 未能通知 daemon（可能未运行），重启 daemon 后生效${C_RESET}"
             fi
+            return "$mode_rc"
             ;;
     esac
 }
@@ -2169,13 +2274,14 @@ maintenance_cmd() {
                 [[ -n "$cur_reason" ]] && echo "${C_DIM}原因: $cur_reason${C_RESET}"
                 return 0
             fi
-            echo "${reason:-系统维护}" > "$MAINT_FILE" 2>/dev/null
-            if [[ $? -ne 0 ]]; then
-                echo "${C_RED}错误: 无法创建维护标记文件，请使用 sudo${C_RESET}" >&2
-                echo "${C_DIM}  sudo task-submit --maintenance on${C_RESET}" >&2
+            if ! echo "${reason:-系统维护}" > "$MAINT_FILE"; then
+                queue_write_error "无法创建维护标记文件" "$MAINT_FILE"
                 exit 1
             fi
-            chmod 644 "$MAINT_FILE"
+            if ! chmod 644 "$MAINT_FILE"; then
+                queue_write_error "维护标记已创建，但无法设置读取权限" "$MAINT_FILE"
+                exit 1
+            fi
             echo "${C_GREEN}维护模式已开启${C_RESET}"
             [[ -n "$reason" ]] && echo "${C_DIM}原因: $reason${C_RESET}"
             echo ""
@@ -2187,10 +2293,8 @@ maintenance_cmd() {
                 echo "${C_DIM}维护模式未开启${C_RESET}"
                 return 0
             fi
-            rm -f "$MAINT_FILE" 2>/dev/null
-            if [[ $? -ne 0 ]]; then
-                echo "${C_RED}错误: 无法删除维护标记文件，请使用 sudo${C_RESET}" >&2
-                echo "${C_DIM}  sudo task-submit --maintenance off${C_RESET}" >&2
+            if ! rm -f "$MAINT_FILE"; then
+                queue_write_error "无法删除维护标记文件" "$MAINT_FILE"
                 exit 1
             fi
             echo "${C_GREEN}维护模式已关闭，任务调度恢复${C_RESET}"
@@ -2550,7 +2654,12 @@ show_queue_config() {
 
 # 列出任务（增强版）
 list_tasks() {
-    local has_any=false
+    local has_any=false dir
+    for dir in "$PENDING_DIR" "$RUNNING_DIR" "$DONE_DIR"; do
+        if [[ ! -d "$dir" || ! -r "$dir" || ! -x "$dir" ]]; then
+            echo "警告: 无法读取 $dir，任务列表可能不完整。请核对 STATE_DIR 和目录权限。" >&2
+        fi
+    done
 
     local -a stage_rows=()
     mapfile -t stage_rows < <(stage_cli list --budget="${MEMORY_BUDGET:-0}")

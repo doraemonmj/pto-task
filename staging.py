@@ -32,6 +32,20 @@ def describe(j, status):
         print(f"  {child}  {status}  parent={j['id']}  exit={j.get('child_exit', '-')}")
 
 
+def request_cancel(path, reason):
+    try:
+        marker(path, reason)
+    except OSError as exc:
+        action = "无法写入取消请求，任务可能仍在执行"
+        if not exc.filename:
+            exc.filename = str(path)
+        try:
+            from queue_errors import describe as describe_error
+        except ImportError:
+            raise ValueError(f"{action}，{exc}。请管理员检查 queue_errors.py 是否安装完整。") from exc
+        raise ValueError(describe_error(action, exc)) from exc
+
+
 def cancel_pending(store, job, reason):
     """The scheduler takes a shared lock on the child during the claim."""
     j = store.read_job(job)
@@ -46,11 +60,11 @@ def cancel_pending(store, job, reason):
             fcntl.flock(stream, fcntl.LOCK_EX)
             if not path.is_file():
                 return False
-            marker(store.kills / ("cancel_" + job), reason)
+            request_cancel(store.kills / ("cancel_" + job), reason)
             return True
     if not store.is_pending(j):
         return False
-    marker(store.kills / ("cancel_" + job), reason)
+    request_cancel(store.kills / ("cancel_" + job), reason)
     return True
 
 
@@ -74,7 +88,7 @@ def control(store, task, op, timeout):
             if not cancel_pending(store, job, "user_cancel"):
                 raise ValueError("already claimed; use --kill")
         else:
-            marker(store.kills / ("stage_" + job), "user_cancel")
+            request_cancel(store.kills / ("stage_" + job), "user_cancel")
         print("已发送取消请求: " + job)
         return 0
     if op == "log":
@@ -124,7 +138,7 @@ def follow(store, job, task, timeout, interactive):
     forward = interactive and sys.stdin.isatty()
 
     def interrupt(sig, frame):
-        marker(store.kills / ("stage_" + job), "signal")
+        request_cancel(store.kills / ("stage_" + job), "signal")
         sys.exit(130 if sig == signal.SIGINT else 143)
 
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

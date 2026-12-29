@@ -154,7 +154,7 @@ printf '%s\n' 'installed-revision' > "$APP_DIR/.pto-task-release"
 rm -f "$APP_DIR/.pto-task-restart-required" "$APP_DIR/.pto-task-activation-retry" \
     "$TEST_ROOT/install-call"
 if RETRY_SETUP_FAIL=true RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" \
-    PATH="$FAKE_BIN:$PATH" /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy"; then
+    PATH="$FAKE_BIN:$PATH" /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy" 2>"$TEST_ROOT/install.stderr"; then
     echo 'error: updater succeeded after setup failed' >&2
     exit 1
 fi
@@ -163,6 +163,23 @@ grep -Fq -- '--enable-auto-update' "$TEST_ROOT/install-call"
 grep -Fq 'setup: simulated setup permission failure' "$LOGS_DIR/auto-update.log"
 grep -Fq 'update failed while installing app (rc=42 target=aaaaaaaaaaaa)' \
     "$LOGS_DIR/auto-update.log"
+grep -Fq 'update failed while installing app (rc=42 target=aaaaaaaaaaaa)' "$TEST_ROOT/install.stderr"
+grep -Fq "$LOGS_DIR/auto-update.log" "$TEST_ROOT/install.stderr"
+if grep -Fq 'simulated setup permission failure' "$TEST_ROOT/install.stderr"; then exit 1; fi
+
+# Distinguish a broken shared directory from a wrong lock mode and a setup failure.
+for target in "$STATE_DIR/locks" "$STATE_DIR/locks/update-reservation.lock"; do
+    old_mode=$(stat -c %a "$target")
+    chmod 755 "$target"
+    if RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
+        /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy" 2>"$TEST_ROOT/lock.stderr"; then
+        echo "error: updater accepted incorrect mode on $target" >&2
+        exit 1
+    fi
+    grep -Fq "$target" "$TEST_ROOT/lock.stderr"
+    grep -Fq "$old_mode" "$TEST_ROOT/lock.stderr"
+    chmod "$old_mode" "$target"
+done
 
 # The root updater must never source installer options that another user can
 # modify. This is a root-code-execution boundary, not merely a mode preference.
@@ -199,13 +216,16 @@ touch "$APP_DIR/.pto-task-restart-required"
 rm -f "$TEST_ROOT/systemctl-calls" "$TEST_ROOT/restarted"
 if SYSTEMCTL_RESTART_FAIL=true RETRY_TEST_ROOT="$TEST_ROOT" \
     RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
-    /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy"; then
+    /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy" 2>"$TEST_ROOT/restart.stderr"; then
     echo 'error: updater succeeded after daemon restart failed' >&2
     exit 1
 fi
 [[ -e "$APP_DIR/.pto-task-restart-required" ]]
 [[ -e "$APP_DIR/.pto-task-activation-retry" ]]
 grep -Fq 'daemon restart failed; activation will be retried' "$LOGS_DIR/auto-update.log"
+grep -Fq 'daemon restart failed; activation will be retried' "$TEST_ROOT/restart.stderr"
+grep -Fq "$LOGS_DIR/taskqueue.log" "$TEST_ROOT/restart.stderr"
+grep -Fq 'pto-task.service' "$TEST_ROOT/restart.stderr"
 
 rm -f "$TEST_ROOT/systemctl-calls" "$TEST_ROOT/restarted"
 SYSTEMCTL_INACTIVE=true RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" \
