@@ -9,9 +9,11 @@ BIN_DIR="$TEST_ROOT/bin"
 SBIN_DIR="$TEST_ROOT/sbin"
 mkdir -p "$BIN_DIR" "$SBIN_DIR"
 
-bash "$REPO_DIR/setup.sh" --no-init-config --disable-auto-update \
-    --tools-root "$TOOLS_ROOT" \
-    --bin-dir "$BIN_DIR" --sbin-dir "$SBIN_DIR" >/dev/null
+install_queue() {
+    bash "$REPO_DIR/setup.sh" --no-init-config --tools-root "$TOOLS_ROOT" \
+        --bin-dir "$BIN_DIR" --sbin-dir "$SBIN_DIR" "$@" >/dev/null
+}
+install_queue
 install_root="$TOOLS_ROOT/pto-task"
 [[ -x "$install_root/app/lib/repo-auto-update/updater.sh" ]]
 [[ -x "$install_root/app/lib/repo-auto-update/manifest.py" ]]
@@ -33,5 +35,10 @@ grep -Fqx 'OnCalendar=*-*-* 03:37:00 Asia/Shanghai' \
     "$install_root/app/pto-task-auto-update.timer"
 grep -Fqx 'RandomizedDelaySec=20min' \
     "$install_root/app/pto-task-auto-update.timer"
+
+install_queue --enable-auto-update
+grep -Fqx 'INSTALL_ENABLE_AUTO_UPDATE=true' "$install_root/app/.pto-task-install-options"
+install_queue
+grep -Fqx 'INSTALL_ENABLE_AUTO_UPDATE=false' "$install_root/app/.pto-task-install-options"
 
 echo 'repository-controlled update layout tests passed'

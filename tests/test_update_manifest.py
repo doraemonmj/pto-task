@@ -23,10 +23,10 @@ class UpdateManifestTest(unittest.TestCase):
                 "sequence": 0,
                 "allow_rollback": False,
             }),
-            (False, "", "automatic", 0, False),
+            (False, "", "automatic", 0, False, False),
         )
 
-    def test_enabled_manifest_requires_full_commit(self):
+    def test_pin_requires_full_commit(self):
         target = "a" * 40
         self.assertEqual(
             self.parse({
@@ -37,7 +37,7 @@ class UpdateManifestTest(unittest.TestCase):
                 "sequence": 1,
                 "allow_rollback": False,
             }),
-            (True, target, "automatic", 1, False),
+            (True, target, "automatic", 1, False, False),
         )
         with self.assertRaisesRegex(ValueError, "full lowercase"):
             self.parse({
@@ -70,8 +70,17 @@ class UpdateManifestTest(unittest.TestCase):
                 "sequence": 0,
                 "allow_rollback": False,
             }),
-            (True, "", "automatic", 0, False),
+            (True, "", "automatic", 0, False, False),
         )
+
+    def test_track_branch(self):
+        value = dict(schema=1, enabled=True, target="", track_branch=True,
+                     activation="automatic", sequence=2, allow_rollback=False)
+        self.assertEqual(self.parse(value), (True, "", "automatic", 2, False, True))
+        for invalid in (dict(track_branch="true"), dict(target="a" * 40),
+                        dict(allow_rollback=True), dict(sequence=0)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.parse({**value, **invalid})
 
     def test_enabled_rollout_requires_positive_sequence(self):
         with self.assertRaisesRegex(ValueError, "positive sequence"):

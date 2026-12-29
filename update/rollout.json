@@ -1,8 +1,9 @@
 {
   "schema": 1,
-  "enabled": true,
-  "target": "c29cc060ea4bd20b3fcd0db0c0cc9c304bfa1eba",
+  "enabled": false,
+  "target": "",
+  "track_branch": true,
   "activation": "automatic",
-  "sequence": 1,
+  "sequence": 2,
   "allow_rollback": false
 }

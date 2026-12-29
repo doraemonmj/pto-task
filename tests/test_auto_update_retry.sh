@@ -64,6 +64,10 @@ if [[ "${1:-}" == -C && "${3:-}" == rev-parse && "${4:-}" == HEAD ]]; then
     printf '%s\n' "$PTO_TASK_UPDATE_TARGET"
     exit 0
 fi
+if [[ "${3:-} ${4:-}" == 'merge-base --is-ancestor' ]]; then
+    [[ "$5" == "$OLDER_REVISION" && "$6" == "$PTO_TASK_UPDATE_TARGET" ]]
+    exit $?
+fi
 exit 2
 EOF
 
@@ -115,6 +119,17 @@ RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
 rm "$STATE_DIR/pending/task_busy"
 mv "$TEST_ROOT/original.conf" "$CONFIG_DIR/taskqueue.conf"
 
+# A newer manual installation must survive an older poll already in flight.
+export OLDER_REVISION=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+echo cccccccccccccccccccccccccccccccccccccccc > "$APP_DIR/.pto-task-release"
+if RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
+    /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy"; then
+    echo 'error: updater replaced a newer manual deployment' >&2
+    exit 1
+fi
+[[ ! -e "$TEST_ROOT/install-call" ]]
+grep -Fq 'does not advance the installed application' "$LOGS_DIR/auto-update.log"
+echo "$OLDER_REVISION" > "$APP_DIR/.pto-task-release"
 config_before="$(sha256sum "$CONFIG_DIR/taskqueue.conf")"
 RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" PATH="$FAKE_BIN:$PATH" \
     /usr/bin/bash "$APP_DIR/pto-task-repo-update-deploy"
@@ -127,13 +142,14 @@ grep -Fq 'idle wait capped from 21600s to 7200s' "$LOGS_DIR/auto-update.log"
 grep -Fq 'updated app to revision aaaaaaaaaaaa; daemon restarted' "$LOGS_DIR/auto-update.log"
 grep -Fq 'LOCAL_SENTINEL="keep-me"' "$CONFIG_DIR/taskqueue.conf"
 grep -Fq -- '--non-interactive' "$TEST_ROOT/install-call"
-grep -Fq -- '--enable-auto-update' "$TEST_ROOT/install-call"
+grep -Fq -- '--disable-auto-update' "$TEST_ROOT/install-call"
 grep -Fq 'restart pto-task.service' "$TEST_ROOT/systemctl-calls"
 [[ ! -e "$APP_DIR/.pto-task-restart-required" ]]
 [[ ! -e "$APP_DIR/.pto-task-activation-retry" ]]
 
 # Installer stderr/stdout and its real exit status must survive in the updater
 # log. A failed install must not be mistaken for an activated new revision.
+printf '%s\n' 'INSTALL_ENABLE_AUTO_UPDATE=true' > "$APP_DIR/.pto-task-install-options"
 printf '%s\n' 'installed-revision' > "$APP_DIR/.pto-task-release"
 rm -f "$APP_DIR/.pto-task-restart-required" "$APP_DIR/.pto-task-activation-retry" \
     "$TEST_ROOT/install-call"
@@ -143,6 +159,7 @@ if RETRY_SETUP_FAIL=true RETRY_TEST_ROOT="$TEST_ROOT" RETRY_APP_DIR="$APP_DIR" \
     exit 1
 fi
 [[ "$(<"$APP_DIR/.pto-task-release")" == installed-revision ]]
+grep -Fq -- '--enable-auto-update' "$TEST_ROOT/install-call"
 grep -Fq 'setup: simulated setup permission failure' "$LOGS_DIR/auto-update.log"
 grep -Fq 'update failed while installing app (rc=42 target=aaaaaaaaaaaa)' \
     "$LOGS_DIR/auto-update.log"

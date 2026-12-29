@@ -133,9 +133,13 @@ else
     chown -R root:root "$checkout"
 fi
 
+# Resolve once per poll. A push during verification belongs to the next poll.
+branch_tip=$(git -C "$checkout" rev-parse --verify \
+    "refs/remotes/origin/$REPO_AUTO_UPDATE_BRANCH^{commit}") || \
+    fail "cannot resolve the fetched update branch"
 manifest=$checkout_root/rollout.json
 if ! git -C "$checkout" show \
-        "origin/$REPO_AUTO_UPDATE_BRANCH:$REPO_AUTO_UPDATE_MANIFEST" \
+        "$branch_tip:$REPO_AUTO_UPDATE_MANIFEST" \
         >"$manifest" 2>/dev/null; then
     fail "repository has no $REPO_AUTO_UPDATE_MANIFEST"
 fi
@@ -143,7 +147,7 @@ rollout_output=$checkout_root/rollout.output
 python3 "$MANIFEST_PARSER" "$manifest" >"$rollout_output" || \
     fail "invalid rollout manifest"
 mapfile -t rollout <"$rollout_output"
-((${#rollout[@]} == 5)) || fail "invalid rollout manifest response"
+((${#rollout[@]} == 6)) || fail "invalid rollout manifest response"
 
 if [[ ${rollout[0]} != true ]]; then
     log "remote rollout is paused"
@@ -152,7 +156,10 @@ fi
 target=${rollout[1]}
 sequence=${rollout[3]}
 allow_rollback=${rollout[4]}
-if [[ -z "$target" ]]; then
+track_branch=${rollout[5]}
+if [[ "$track_branch" == true ]]; then
+    target=$branch_tip
+elif [[ -z "$target" ]]; then
     log "deployment is enabled; no target is selected"
     exit 0
 fi
@@ -171,14 +178,23 @@ if [[ "$installed" == "$target" ]]; then
     log "target ${target:0:12} is already deployed"
     exit 0
 fi
-if ((sequence == installed_sequence && installed_sequence != 0)); then
+if [[ "$track_branch" == true ]]; then
+    # One sequence can cover many fast-forwards. Refuse rewrites even when
+    # the installed commit is no longer present in the single-branch clone.
+    if [[ -n "$installed" ]]; then
+        git -C "$checkout" merge-base --is-ancestor "$installed" "$target" || \
+            fail "branch tip does not advance the installed revision"
+    elif ((installed_sequence != 0)); then
+        fail "missing installed revision for sequence $installed_sequence"
+    fi
+elif ((sequence == installed_sequence && installed_sequence != 0)); then
     fail "rollout sequence $sequence was reused for a different target"
 fi
 
 git -C "$checkout" cat-file -e "$target^{commit}" 2>/dev/null || \
     fail "rollout target is not present on fetched branch"
 git -C "$checkout" merge-base --is-ancestor \
-    "$target" "origin/$REPO_AUTO_UPDATE_BRANCH" || \
+    "$target" "$branch_tip" || \
     fail "rollout target is not an ancestor of the configured branch"
 git -C "$checkout" checkout --detach "$target" >/dev/null 2>&1 || \
     fail "cannot check out rollout target"
@@ -198,7 +214,7 @@ if ! runuser -u "$REPO_AUTO_UPDATE_TEST_USER" -- env HOME="$test_home" \
     fail "candidate ${target:0:12} failed verification"
 fi
 
-if REPO_AUTO_UPDATE_ADAPTER_MODE=apply \
+if REPO_AUTO_UPDATE_ADAPTER_MODE=apply REPO_AUTO_UPDATE_ALLOW_ROLLBACK="$allow_rollback" \
         "$REPO_AUTO_UPDATE_APPLY" "$checkout" "$target" "$checkout_root"; then
     atomic_write "$RELEASE_FILE" "$target"
     atomic_write "$SEQUENCE_FILE" "$sequence"
