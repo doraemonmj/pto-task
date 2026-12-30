@@ -126,7 +126,7 @@ def collect(db, state_dir, last_output=None, retention_days=30, now=None):
                  finished, fields.get('DEVICE', ''),
                  int(fields['EXIT_CODE']) if fields.get('EXIT_CODE', '').lstrip('-').isdigit() else None, uid))
             tasks += 1
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, OverflowError) as exc:
             print(f'skip task {path.name}: {exc}', file=sys.stderr)
     if last_output is None:
         last_output = subprocess.run(['last', '--time-format', 'iso', '-w', '-R'],

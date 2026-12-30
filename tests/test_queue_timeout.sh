@@ -257,6 +257,11 @@ fi
 owner=$(id -un)
 source "$REPO_DIR/schedulers/_runtime_caps.sh"
 parse_user_runtime_caps 'alice=3600,bob=0'
+valid_runtime_seconds 0008
+valid_runtime_seconds 0
+valid_runtime_seconds 4294967295
+if valid_runtime_seconds 4294967296; then echo "accepted wrapped timer" >&2; exit 1; fi
+if valid_runtime_seconds 18446744073709551616; then echo "accepted overflowing cap" >&2; exit 1; fi
 for invalid in 'alice=-1' 'alice=0,alice=3' 'alice=1,' 'alice=18446744073709551616'; do
     if parse_user_runtime_caps "$invalid"; then echo "accepted invalid cap: $invalid" >&2; exit 1; fi
     [[ "${USER_RUNTIME_CAPS[*]}" == 'alice=3600 bob=0' ]]
@@ -302,6 +307,14 @@ cap_test 0
 grep -Fq '(max_time=0s)' "$daemon_logs/taskqueue.log"
 TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
 grep -Fxq "           │ 例外用户：$owner（不限时）" "$TEST_ROOT/list.out"
+
+# An invalid global cap must not silently disable a previously valid limit.
+reload_caps 'MAX_TIME_HARD_CAP=18446744073709551616'
+grep -Fq 'invalid MAX_TIME_HARD_CAP;' "$daemon_logs/taskqueue.log"
+grep 'config reloaded:' "$daemon_logs/taskqueue.log" | tail -1 | grep -Fq 'hard_cap=1 '
+TASKQUEUE_CONF="$daemon_config" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
+grep -Fq "默认上限配置异常" "$TEST_ROOT/list.out"
+
 reload_caps ""
 if cap_test 18446744073709551616; then echo 'expected host cap to expire' >&2; exit 1; fi
 grep -Fq '任务超时 (1s)' "$TEST_ROOT/cap.out"

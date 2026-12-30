@@ -84,15 +84,6 @@ show_status() {
     done
 }
 
-# 校验 device_id 为非负整数
-validate_device_id() {
-    local id="$1"
-    if [[ ! "$id" =~ ^[0-9]+$ ]]; then
-        echo "${C_RED}错误: 无效的 device_id '$id'，必须为非负整数${C_RESET}" >&2
-        exit 1
-    fi
-}
-
 device_ids_raw=""
 timeout=600
 cmd=()
@@ -115,10 +106,19 @@ build_cmd_string() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --timeout|-t) timeout="$2"; shift 2 ;;
+        --timeout|-t)
+            [[ "${2:-}" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] || {
+                echo "错误: $1 需要非负等待秒数" >&2
+                exit 1
+            }
+            timeout="$2"; shift 2 ;;
         --status)     show_status; exit 0 ;;
-        -c)           cmd_string="$2"; shift 2 ;;
-        --)           shift; cmd=("$@"); break ;;
+        -c)
+            [[ -n "${2:-}" ]] || { echo "错误: -c 缺少命令" >&2; exit 1; }
+            cmd_string="$2"; shift 2 ;;
+        --)
+            [[ -n "${2:-}" ]] || { echo "错误: -- 后需要命令" >&2; exit 1; }
+            shift; cmd=("$@"); break ;;
         --help|-h)
             cat <<'EOF'
 npu-lock — NPU 设备互斥锁
@@ -184,10 +184,13 @@ if [[ -n "$cmd_string" && ${#cmd[@]} -gt 0 ]]; then
 fi
 
 # 解析逗号分隔的设备列表，校验并按升序排序（防死锁）
+# Lock filenames use the literal ID. A leading zero would create a second
+# independent lock for the same physical device.
+if [[ ! "$device_ids_raw" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then
+    echo "错误: 设备号必须是无前导零的非负整数，多个设备号请用逗号分隔" >&2
+    exit 1
+fi
 IFS=',' read -ra raw_ids <<< "$device_ids_raw"
-for id in "${raw_ids[@]}"; do
-    validate_device_id "$id"
-done
 sorted_ids=($(printf '%s\n' "${raw_ids[@]}" | sort -n -u))
 
 # 确保锁目录存在
@@ -310,7 +313,7 @@ for dev in "${need_lock[@]}"; do
         echo "${C_DIM}[npu-lock] 当前访问可继续；请管理员执行 sudo bash deploy.sh 统一为 root:root 0666${C_RESET}" >&2
     fi
 
-    if [[ $timeout -eq 0 ]]; then
+    if [[ $timeout =~ ^(0+|0*[.]0+)$ ]]; then
         echo "${C_DIM}[npu-lock] 获取设备 ${dev} 的锁 (无超时)...${C_RESET}" >&2
         flock "$fd" || exit 1
     else

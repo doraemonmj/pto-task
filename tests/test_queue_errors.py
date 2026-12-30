@@ -47,6 +47,48 @@ class QueueErrors(QueueFixture):
                 self.assertIn("--device", self.fail_cli("--device", device, "true"))
         self.assertFalse(any(self.pending.iterdir()))
 
+    def test_ambiguous_commands_and_bad_deadlines_are_not_published(self):
+        for args in (
+            ("true", "false"), ("--run", "true\nexit 23"), ("echo hello\rbye",),
+            ("--timeout", "junk", "true"), ("--timeout", "-1", "true"),
+            ("--timeout", "18446744073709551616", "true"), ("--max-time", "2m", "true"),
+        ):
+            with self.subTest(args=args):
+                self.fail_cli(*args)
+        self.assertFalse(any(self.pending.iterdir()))
+
+    def test_lock_parser_never_hangs_or_enters_a_shell_on_missing_arguments(self):
+        for args in (("--timeout",), ("-t",), ("-c",), ("--",), ("-t", "bad", "--", "true")):
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    ["bash", REPO / "npu_lock.sh", "0", *args], cwd=self.root,
+                    env=dict(self.env, TASKQUEUE_LOCK_STATE_DIR=str(self.state)),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=1,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(any((self.state / "locks").glob("npu_device*")))
+
+    def test_lock_ids_have_one_spelling_per_device(self):
+        for device in ("01", "1,", "0,01", "1,,2", "1\n2"):
+            with self.subTest(device=device):
+                proc = subprocess.run(
+                    ["bash", REPO / "npu_lock.sh", device, "--", "true"], cwd=self.root,
+                    env=dict(self.env, TASKQUEUE_LOCK_STATE_DIR=str(self.state)),
+                    capture_output=True, timeout=2,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(any((self.state / "locks").glob("npu_device*")))
+
+    def test_env_file_preserves_last_line_and_strips_crlf(self):
+        path = self.root / "test.env"
+        path.write_bytes(b'export QUEUE_ITEM="a=b"\r\nQUEUE_LAST=last')
+        task = subprocess.check_output(
+            ["bash", self.cli, "--env-file", path, "true"], env=self.env,
+            cwd=self.root, timeout=5, text=True,
+        ).strip()
+        entries = (self.pending / (task + ".env")).read_bytes().split(b"\0")
+        self.assertEqual(entries[-3:], [b"QUEUE_ITEM=a=b", b"QUEUE_LAST=last", b""])
+
     def test_old_invalid_request_is_rejected_without_execution(self):
         (self.pending / JOB).write_text("DEVICE=autp\nCOMMAND=touch ran\n")
         self.start_daemon()
@@ -285,11 +327,13 @@ exit "$CHMOD_RESULT"
         (self.pending / JOB).touch()
         self.assertIn("尚未生成日志", self.fail_cli("--log", JOB))
         (self.pending / JOB).unlink()
-        for record in ("COMMAND=private-command\n", "EXIT_CODE=private-value\n"):
+        for record in ("COMMAND=private-command\n", "EXIT_CODE=private-value\n",
+                       "EXIT_CODE=256\n", "EXIT_CODE=0=\n", "EXIT_CODE=0\nEXIT_CODE=17\n"):
             (self.state / "done" / JOB).write_text(record)
             err = self.fail_cli("--status", JOB)
             self.assertIn("EXIT_CODE", err)
             self.assertIn(str(self.logs / "taskqueue.log"), err)
+            self.assertIn("EXIT_CODE", self.fail_cli("--wait", JOB))
 
     @unittest.skipIf(os.getuid() == 0, "root bypasses file mode checks")
     def test_unreadable_log_is_not_reported_as_missing(self):

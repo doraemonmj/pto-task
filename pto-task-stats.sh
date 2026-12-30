@@ -40,11 +40,24 @@ report_user="$(id -un)"
 [[ "$(id -u)" -eq 0 ]] && report_user=""
 # Stream filenames over stdin instead of passing a week of paths in argv.
 printf '%s\n' "${files[@]}" | awk -v state="$STATE_DIR" -v now="$now" -v days="$days" -v report_user="$report_user" '
-function epoch(s, p) { p=substr(s,1,19); gsub(/[-T:]/," ",p); return mktime(p) }
+function epoch(s, p,zone,offset,t) {
+  p=substr(s,1,19); gsub(/[-T:]/," ",p)
+  zone=substr(s,20); sub(/^[.][0-9]+/,"",zone)
+  if (zone=="") return mktime(p)
+  if (zone=="Z") return mktime(p,1)
+  if (zone !~ /^[+-][0-9][0-9]:[0-9][0-9]$/) return -1
+  offset=(substr(zone,2,2)*60+substr(zone,5,2))*60
+  t=mktime(p,1)
+  return t<0 ? -1 : t-(substr(zone,1,1)=="+" ? offset : -offset)
+}
 function value() { return substr($0,index($0,"=")+1) }
 function flush( s,e,d,n,a) {
-  if(!have) return; s=epoch(start); if(!s) s=epoch(submit); e=epoch(finish); if(!e) e=now
-  if((report_user!="" && user!=report_user) || !s || e<=s || (days>0 && e<now-days*86400)) return
+  # mktime returns -1 for missing timestamps. Never charge queue time or
+  # treat a finished record without a valid end as a live allocation.
+  if(!have || skipped || start=="" || (report_user!="" && user!=report_user)) return
+  s=epoch(start); e=(running && finish=="") ? now : epoch(finish)
+  if(s<0 || e<=s || (days>0 && e<now-days*86400)) return
+  if(dev!="" && dev!="none" && dev !~ /^[0-9]+(,[0-9]+)*$/) return
   if(days>0 && s<now-days*86400) s=now-days*86400; d=e-s; n=(dev==""||dev=="none")?0:split(dev,a,",")
   tasks[user]++; card[user]+=d*n; total+=d*n
 }
@@ -70,10 +83,11 @@ BEGIN {
     }
     if (rc<=0) { close(path); continue }
     seen[id]=1
-    flush(); have=1; user="?"; submit=start=finish=dev=""
+    flush(); have=1; skipped=0; user="?"; start=finish=dev=""
+    running=(index(path,state "/running/")==1)
     do {
       if (/^SUBMIT_USER=/) user=value()
-      if (/^SUBMIT_TIME=/) submit=value()
+      if (/^ACCOUNTING_STATE=not_started$/) skipped=1
       if (/^START_TIME=/) start=value()
       if (/^FINISH_TIME=/) finish=value()
       if (/^DEVICE=/) dev=value()

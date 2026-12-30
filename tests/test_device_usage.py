@@ -252,10 +252,27 @@ else:
                               env=env, capture_output=True, text=True, timeout=8)
 
     def test_a3_and_a5_query_correct_card_and_preserve_exit(self):
+        # A slow probe can break the consecutive-zero streak. Wait for the
+        # actual observation, bounded below execute()'s process timeout.
+        workload = """\
+import json, sys, time
+from pathlib import Path
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    try:
+        if json.loads(Path(sys.argv[1]).read_bytes())['devices']['12']['event_count']:
+            break
+    except json.JSONDecodeError:
+        pass  # The sampler rewrites its snapshot in place.
+    time.sleep(.05)
+print('result')
+sys.exit(7)
+"""
         for profile, table in (('a3', A3_TABLE), ('a3', A3_PHYSICAL_TABLE), ('a5', A5_TABLE)):
             with self.subTest(profile=profile):
                 self.trace.unlink(missing_ok=True)
-                result = self.execute(['bash', '-c', 'sleep 1.3; echo result; exit 7'],
+                self.output.write_bytes(b'')
+                result = self.execute([sys.executable, '-I', '-c', workload, str(self.output)],
                                       TABLE=table, PROBE_MODE=profile)
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertIn('result', result.stdout)
@@ -381,7 +398,9 @@ else:
         invalid_event = json.loads(json.dumps(missing_event))
         invalid_event['devices']['12']['events'] = [dict(started_at=float('nan'),
             last_observed_at=0, ended_at=None, end_reason=None)]
-        for payload in ('[' * 2000 + '0' + ']' * 2000, json.dumps(missing_event), json.dumps(invalid_event)):
+        huge_time = dict(missing_event, updated_at=10**400)
+        for payload in ('[' * 2000 + '0' + ']' * 2000, json.dumps(missing_event),
+                        json.dumps(invalid_event), json.dumps(huge_time)):
             with self.subTest(payload=payload[:30]):
                 self.output.write_text(payload)
                 ranked = subprocess.run(['bash', str(REPO / 'task-submit.sh'), '--usage-ranking', '--json'],

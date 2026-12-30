@@ -106,10 +106,10 @@ def explain(state, task):
         print(f"父任务 {parent}  阶段 {job['phase']}")
         if job["phase"] == "WAIT_MEMORY":
             return pause or STAGING.get(job.get("wait_reason"), UNKNOWN)
-        if store.child_state(job) == "WAIT_DATA":
-            return pause or "等待预加载数据"
         if job["phase"] == "RELEASING":
             return "正在释放预加载资源"
+        if job["phase"] == "STAGING" or store.child_state(job) == "WAIT_DATA":
+            return "等待预加载数据" + ("，" + pause if pause else "")
         if job["child"]:
             task = job["child"]
             print(f"设备子任务 {task}")

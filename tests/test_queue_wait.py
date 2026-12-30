@@ -19,6 +19,15 @@ class QueueWaitTests(QueueFixture):
         self.assertEqual(reply.returncode, code, reply.stderr)
         return reply.stdout
 
+    def test_parent_is_visible_before_child_allocation(self):
+        task = "0101aaabbb11"
+        active = self.state / "staging/active"
+        active.mkdir(parents=True)
+        (active / task).write_text(json.dumps(dict(
+            id=task, phase="STAGING", start=1, reserved=4096, child="",
+        )))
+        self.assertIn("等待预加载数据", self.why(task))
+
     def test_scheduler_capacity_is_observed_and_invalidated(self):
         with self.config.open("a") as config:
             config.write('AVAILABLE_DEVICES=0,1,2\nDEVICE_GROUPS="0,1;2"\n')

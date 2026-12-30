@@ -389,8 +389,20 @@ while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
             shift 2 ;;
         --timeout|--max-time)
             [[ -n "${2:-}" && "$2" != --* ]] || { echo "缺少 $1 参数" >&2; exit 1; }
+            if [[ ! "$2" =~ ^[0-9]+$ ]]; then
+                echo "错误: $1 需要非负整数秒" >&2
+                exit 1
+            fi
             if [[ "$1" == --timeout ]]; then
-                TIMEOUT="$2"; WAIT_OVERRIDE=$2
+                # The ordinary waiter converts seconds to milliseconds using
+                # Bash arithmetic. Normalize decimal input before that step.
+                TIMEOUT=${2#"${2%%[!0]*}"}
+                TIMEOUT=${TIMEOUT:-0}
+                if (( ${#TIMEOUT} > 16 || TIMEOUT > 9223372036854775 )); then
+                    echo "错误: --timeout 超出排队计时范围" >&2
+                    exit 1
+                fi
+                WAIT_OVERRIDE=$TIMEOUT
             else
                 MAX_TIME="$2"
             fi
@@ -1713,7 +1725,8 @@ EOF
     # home 下的文件，避免运行依赖于某个账户的 HOME 布局。
     local env_vars_file="${TASKQUEUE_ENV_VARS_FILE:-}"
     if [[ -f "$env_vars_file" ]]; then
-        while IFS= read -r varname; do
+        while IFS= read -r varname || [[ -n "$varname" ]]; do
+            varname=${varname%$'\r'}
             [[ -z "$varname" || "$varname" == \#* ]] && continue
             varname="${varname%%[[:space:]]*}"
             if [[ -n "${!varname+x}" ]]; then
@@ -1744,7 +1757,8 @@ EOF
             echo "${C_YELLOW}警告: 环境变量文件 $envfile 不存在，已跳过${C_RESET}" >&2
             continue
         fi
-        while IFS= read -r line; do
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line=${line%$'\r'}
             [[ -z "$line" || "$line" == \#* ]] && continue
             line="${line#export }"
             if [[ "$line" == *=* ]]; then
@@ -1801,22 +1815,29 @@ open_history() {
 }
 
 result_code() {
-    local history_fd field value
+    local history_fd line value code=""
     open_history "$1" "$DONE_DIR" "" || {
         if [[ $? != 2 ]]; then
             echo "错误: 无法读取任务 $1 的结果，请检查 $DONE_DIR 和归档目录。" >&2
         fi
         return 1
     }
-    while IFS='=' read -r field value; do
-        if [[ "$field" == EXIT_CODE ]]; then
-            [[ "$value" =~ ^[0-9]+$ ]] || break
-            exec {history_fd}<&-
-            printf '%s' "$value"
-            return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == EXIT_CODE=* ]]; then
+            value=${line#*=}
+            # Bash exit wraps 256 to success. Reject ambiguous records too.
+            if [[ -n "$code" || ! "$value" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( value > 255 )); then
+                code=""
+                break
+            fi
+            code=$value
         fi
     done <&"$history_fd"
     exec {history_fd}<&-
+    if [[ -n "$code" ]]; then
+        printf '%s' "$code"
+        return 0
+    fi
     echo "错误: 任务 $1 的结果缺少有效的 EXIT_CODE。请管理员检查 $LOGS_DIR/taskqueue.log。" >&2
     return 1
 }
@@ -1899,11 +1920,9 @@ wait_task() {
     local elapsed_ms=0
     local timeout_ms=$((TIMEOUT * 1000))
     local log_file="$LOGS_DIR/${task_id}.log"
-    local tail_pid=""
-    local wait_client_pid=$BASHPID
+    local tail_pid="" watcher_pid="" history_fd
 
     local fifo_path="$FIFO_DIR/$task_id"
-    local stdin_fwd_pid=""
     local _sig_exit=130   # 由 trap 覆写：INT→130，TERM/HUP→143
 
     # Ctrl+C: 终止远端任务
@@ -1913,7 +1932,7 @@ wait_task() {
         if ! result_path "$task_id"; then
             request_task_cancel "$task_id" signal || exit "$_sig_exit"
         fi
-        [[ -n "$stdin_fwd_pid" ]] && kill "$stdin_fwd_pid" 2>/dev/null && wait "$stdin_fwd_pid" 2>/dev/null
+        [[ -n "$watcher_pid" ]] && kill "$watcher_pid" 2>/dev/null && wait "$watcher_pid" 2>/dev/null
         [[ -n "$tail_pid" ]] && kill "$tail_pid" 2>/dev/null && wait "$tail_pid" 2>/dev/null
         if remove_pending_task "$task_id"; then
             echo ""
@@ -2006,22 +2025,31 @@ wait_task() {
     # 实时跟踪日志。必须 -n +1：tail 默认只从最后 10 行开始跟随，而 tail 挂上来之前
     # 任务往往已经输出了几十行（8 卡任务光 npu-lock 就有 16 行），开头会被静默吞掉 ——
     # 表现为“显示获取的卡和实际获取的对不上”，实际锁全拿到了，只是前几行没显示。
-    # SIGKILL skips our traps. GNU tail must also watch the client lifetime so
-    # daemon-side workload cleanup does not leave an orphaned log follower.
-    tail --pid="$wait_client_pid" -n +1 -f "$log_file" 2>/dev/null &
-    tail_pid=$!
+    # Let GNU tail drain the final bytes at the reader's speed. Its watched
+    # process exits when we close the pipe, even if this client is SIGKILLed.
+    # Open first so archival cannot move the log out from under the follower.
+    if open_history "$task_id" "$LOGS_DIR" .log; then
+        coproc LOG_LIFETIME { IFS= read -r || :; }
+        watcher_pid=$!
+        tail --pid="$watcher_pid" -s 0.1 -n +1 -f <&"$history_fd" &
+        tail_pid=$!
+        exec {history_fd}<&-
+    fi
 
-    # 等待任务完成
+    # A leftover log is not proof of a live task. Check the result again
+    # after leaving this loop in case running/ disappeared on completion.
+    _wait_for_result() {
+        [[ -f "$PENDING_DIR/$task_id" || -f "$RUNNING_DIR/$task_id" ]] && ! result_path "$task_id"
+    }
     if [[ "$INTERACTIVE" == "true" ]]; then
         # 交互模式：前台转发 stdin，用 read -t 超时轮询任务状态
         # 等待 FIFO 出现
-        while [[ ! -p "$fifo_path" ]] && ! result_path "$task_id"; do
+        while [[ ! -p "$fifo_path" ]] && _wait_for_result; do
             sleep 0.2
         done
         if [[ -p "$fifo_path" ]] && [[ -t 0 ]]; then
             # 前台：每秒超时检查任务是否完成，有输入则立刻转发
-            while true; do
-                result_path "$task_id" && break
+            while _wait_for_result; do
                 if read -t 1 -r line; then
                     printf '%s\n' "$line" > "$fifo_path" || {
                         queue_write_error "交互输入转发失败，任务可能仍在执行" "$fifo_path"
@@ -2030,21 +2058,23 @@ wait_task() {
                 fi
             done
         fi
-    else
-        while ! result_path "$task_id"; do
-            sleep 0.2
-        done
     fi
-
-    # 等一小段让 tail 输出完毕
-    sleep 0.2
-    kill "$tail_pid" 2>/dev/null
-    wait "$tail_pid" 2>/dev/null
-    tail_pid=""
-
-    if result_path "$task_id"; then
-        local exit_code
-        exit_code=$(result_code "$task_id") || exit 1
+    # Cache the result before draining a slow output pipe. Cleanup may move
+    # or expire both files while the consumer is still reading.
+    while _wait_for_result; do
+        sleep 0.2
+    done
+    local exit_code lifetime_fd
+    exit_code=$(result_code "$task_id") || exit_code=""
+    if [[ -n "$watcher_pid" ]]; then
+        lifetime_fd=${LOG_LIFETIME[1]}
+        exec {lifetime_fd}>&-
+        wait "$watcher_pid"
+        watcher_pid=""
+        wait "$tail_pid"
+        tail_pid=""
+    fi
+    if [[ -n "$exit_code" ]]; then
         if [[ "$exit_code" == "0" ]]; then
             echo "=== ${C_GREEN}任务完成 (exit=0)${C_RESET} ==="
         elif [[ "$exit_code" == "143" ]]; then
@@ -2585,13 +2615,14 @@ config_row() {
 
 show_runtime_limits() {
     local seconds="${MAX_TIME_HARD_CAP:-0}" entry exceptions=""
-    if [[ "$seconds" =~ ^[0-9]+$ ]]; then
+    source "$SCRIPT_DIR/schedulers/_runtime_caps.sh" || return 1
+    if valid_runtime_seconds "$seconds"; then
         config_row 运行时长 "默认上限：$(format_runtime_cap "$seconds")"
     else
         config_row 运行时长 '默认上限配置异常'
     fi
     if [[ -n "${MAX_TIME_HARD_CAP_BY_USER:-}" ]]; then
-        if source "$SCRIPT_DIR/schedulers/_runtime_caps.sh" && parse_user_runtime_caps "$MAX_TIME_HARD_CAP_BY_USER"; then
+        if parse_user_runtime_caps "$MAX_TIME_HARD_CAP_BY_USER"; then
             for entry in "${USER_RUNTIME_CAPS[@]}"; do
                 exceptions+="${exceptions:+、}${entry%%=*}（$(format_runtime_cap "${entry#*=}")）"
             done
@@ -2822,6 +2853,12 @@ case "${1:-}" in
         if [[ "$1" == --* ]]; then
             echo "${C_RED}错误: 无法把 '$1' 当作任务命令执行${C_RESET}" >&2
             echo "${C_DIM}命令请用引号包裹，例如: task-submit --run \"python train.py\"${C_RESET}" >&2
+            exit 1
+        fi
+        # The queue protocol stores COMMAND and WORK_DIR as single records.
+        # Never claim success for just the first line or first argument.
+        if [[ $# != 1 || "$1$PWD$STAGE_PREPARE$DEVICE_CONF_PATH" == *[$'\r\n']* ]]; then
+            echo "错误: 请用引号传入一条单行命令，命令或路径不能含换行符。多行命令请先写入脚本。" >&2
             exit 1
         fi
         resolve_ptoas
