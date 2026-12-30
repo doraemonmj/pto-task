@@ -19,6 +19,7 @@ scheduler_reset_decision() {
     SCHEDULER_DECISION=""
     SCHEDULER_DECISION_DEVICES=""
     SCHEDULER_DECISION_REASON=""
+    SCHEDULER_WAIT_CAPACITY="-"
 }
 
 scheduler_set_decision() {
@@ -344,7 +345,7 @@ scheduler_devices_subset() {
 scheduler_find_free_devices() {
     local need="$1" pool="${2:-}" excluded="${3:-}"
     local affinity="${4:-${SCHEDULER_TASK_GROUP_AFFINITY:-0}}"
-    local effective id joined group pos group_count prev_count
+    local effective id joined group pos group_count prev_count largest=0
     local wrapped=",$excluded,"
     local -a candidates group_free selected=()
     local -a group_order=() ranked=()
@@ -392,12 +393,14 @@ scheduler_find_free_devices() {
     if (( need > 1 )) && { [[ -n "${SCHEDULER_TASK_ALLOCATION_POOLS:-}" ]] ||
         { [[ "$affinity" == 1 ]] && [[ -n "$(scheduler_device_groups_spec)" ]]; }; }; then
         for group in "${ranked[@]}"; do
-            (( ${free_count[$group]} >= need )) || continue
+            largest=${free_count[$group]}
+            (( largest >= need )) || continue
             IFS=',' read -ra selected <<< "${free_in_group[$group]}"
             joined=$(IFS=,; echo "${selected[*]:0:need}")
             printf '%s' "$joined"
             return 0
         done
+        if [[ ${SCHEDULER_REPORT_FREE:-0} == 1 ]]; then printf 'group:%s' "$largest"; fi
         return 1
     fi
 
@@ -412,6 +415,7 @@ scheduler_find_free_devices() {
             fi
         done
     done
+    if [[ ${SCHEDULER_REPORT_FREE:-0} == 1 ]]; then printf 'pool:%s' "${#selected[@]}"; fi
     return 1
 }
 
@@ -611,9 +615,35 @@ scheduler_valid_device_request() {
     esac
 }
 
+# A bounded set of decisions for the next monitor publication. Only task IDs,
+# reason codes and counts leave the scheduler. Unknown policies get no guess.
+scheduler_note_wait() {
+    local id=${1##*/} reason=$2 related=${3##*/} capacity=${4:--}
+    (( SCHEDULER_WAIT_COUNT < 128 )) || return 0
+    [[ "$id" =~ ^${QUEUE_TASK_ID_PATTERN}$ && ${#id} -le 64 ]] || return 0
+    case "$reason" in
+        priority|concurrency|eight_card_limit|device_in_use|no_free_device|reservation_created|\
+        reserved_concurrency_slot|reserved_pool_overlap) ;;
+        *) return 0 ;;
+    esac
+    if [[ ! "$related" =~ ^${QUEUE_TASK_ID_PATTERN}$ || ${#related} -gt 64 ]]; then related=-; fi
+    [[ "$capacity" =~ ^(group|pool):[0-9]{1,5}$ ]] || capacity=-
+    SCHEDULER_WAIT_ROWS+="$id $reason $related $capacity"$'\n'
+    SCHEDULER_WAIT_COUNT=$((SCHEDULER_WAIT_COUNT + 1))
+}
+
+scheduler_note_remaining() {
+    local i
+    for ((i=$1; i<${#SCHEDULER_ORDERED_TASKS[@]} && SCHEDULER_WAIT_COUNT<128; i++)); do
+        scheduler_note_wait "${SCHEDULER_ORDERED_TASKS[i]}" "$2" "${3:-}"
+    done
+}
+
 # Traverse the pending queue once. Policy modules see a stable per-task snapshot
 # and return exactly one decision; all mutation remains in daemon core.
 scheduler_schedule_tick() {
+    SCHEDULER_WAIT_ROWS=""
+    SCHEDULER_WAIT_COUNT=0
     local task_file task_id pending_request pending_device_count device_pool
     local policy_failed=0 waiting_priority="" request_error index
     local priority_started=0 backfill_below=0
@@ -634,6 +664,7 @@ scheduler_schedule_tick() {
             # If it disappears, the next tick must reconsider them first.
             [[ -f "$waiting_priority" ]] || break
         elif [[ -n "$waiting_priority" && -f "$waiting_priority" ]]; then
+            scheduler_note_remaining "$index" priority "$waiting_priority"
             break
         else
             waiting_priority=""
@@ -642,6 +673,7 @@ scheduler_schedule_tick() {
         [[ "$task_file" == *.env ]] && continue
 
         if (( CURRENT_JOBS >= MAX_CONCURRENT )); then
+            scheduler_note_remaining "$index" concurrency
             log "concurrent limit ($MAX_CONCURRENT), deferring"
             break
         fi
@@ -657,6 +689,7 @@ scheduler_schedule_tick() {
         fi
         if [[ -n "$waiting_priority" ]] &&
            (( pending_device_count <= 0 || pending_device_count >= backfill_below )); then
+            scheduler_note_wait "$task_file" priority "$waiting_priority"
             continue
         fi
         device_pool=$(read_field DEVICE_POOL "$task_file" || true)
@@ -682,6 +715,7 @@ scheduler_schedule_tick() {
         if (( MAX_CONCURRENT_8_CARD_TASKS > 0 )) &&
            (( pending_device_count == 8 )) &&
            (( RUNNING_8_CARD_TASKS >= MAX_CONCURRENT_8_CARD_TASKS )); then
+            scheduler_note_wait "$task_file" eight_card_limit ""
             continue
         fi
 
@@ -705,6 +739,10 @@ scheduler_schedule_tick() {
                 if (( backfill_below )) && scheduler_host_is_full "$device_root"; then break; fi
                 ;;
             defer)
+                case "$SCHEDULER_DECISION_REASON" in
+                    reserved_*) scheduler_note_wait "$task_file" "$SCHEDULER_DECISION_REASON" "${POOL_AWARE_RESERVATION_RESERVED_TASK:-}" ;;
+                    *) scheduler_note_wait "$task_file" "$SCHEDULER_DECISION_REASON" "" "$SCHEDULER_WAIT_CAPACITY" ;;
+                esac
                 # A waiting emergency request keeps its place even when an
                 # earlier member of the same batch started during this tick.
                 if (( index >= SCHEDULER_EMERGENCY_COUNT + SCHEDULER_BOOST_COUNT &&

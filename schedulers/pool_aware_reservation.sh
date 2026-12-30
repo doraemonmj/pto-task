@@ -90,7 +90,8 @@ scheduler_consider_task() {
     fi
 
     if [[ "$pending_request" == auto || "$pending_request" == auto:* ]]; then
-        if ! assigned=$(resolve_device_request "" "$task_id" "$pending_request" "$device_pool"); then
+        if ! assigned=$(SCHEDULER_REPORT_FREE=1 resolve_device_request "" "$task_id" "$pending_request" "$device_pool"); then
+            SCHEDULER_WAIT_CAPACITY=$assigned
             capacity=$(scheduler_pool_capacity "$device_pool")
             if (( pending_device_count >= POOL_AWARE_RESERVATION_MIN_DEVICES &&
                   capacity >= pending_device_count )); then

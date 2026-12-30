@@ -384,6 +384,7 @@ task-submit --device auto --run 'python train.py -d $TASK_DEVICE'
 ```bash
 task-submit --list                  # 所有任务
 task-submit --status <task-id>      # 单个任务状态
+task-submit --why <task-id>         # 查看排队原因和关联任务
 task-submit --log <task-id>         # 任务日志
 task-submit --wait <task-id>        # 重新连上并跟到结束
 task-submit --devices               # 当前 auto 白名单、来源、项目策略与冲突
@@ -393,6 +394,11 @@ task-submit --find "<子串>"          # 按完整命令匹配，只输出 task-
 新任务 ID 共 12 个字符，例如 `1229a7f3c92b`。前四位是本地月日，后八位依次是分配进程 PID 的低 16 位和 16 位随机数，各用四位十六进制表示。
 普通任务、预加载父任务和设备子任务各有独立 ID。提交返回、`--list` 和 `--find` 显示的都是完整 ID，可直接用于 `--kill`、`--log`、`--wait` 和 `--status`。旧版 `task_...` ID 继续有效。
 任务记录过期后 ID 可能重复使用。需要年份时请查看提交时间，排队顺序以调度器为准。
+
+用 `task-submit --why 1229a7f3c92b` 查询最近一次派发判断。输出区分可用卡不足、
+同组卡不足、指定卡忙、优先队首、预留、并发和预加载配额。有关联任务时显示其完整 ID。
+可传父任务或设备子任务 ID。每次快照最多保留 128 条等待记录。调度器停止或快照超过
+15 秒时会提示原因，尚无判断时显示“等待调度器评估”。不估算启动时间。
 
 脚本里请用 `--find` 定位任务。`--list` 会截短长命令，已完成的父任务保留命令首尾，省略中间部分。
 

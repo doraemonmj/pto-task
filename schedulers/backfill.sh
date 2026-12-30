@@ -25,7 +25,8 @@ scheduler_consider_task() {
     # Resolve auto requests against the current in-memory device snapshot. The
     # pending file remains untouched until daemon core validates and claims it.
     if [[ "$pending_request" == auto || "$pending_request" == auto:* ]]; then
-        assigned=$(resolve_device_request "" "$task_id" "$pending_request" "$device_pool") || {
+        assigned=$(SCHEDULER_REPORT_FREE=1 resolve_device_request "" "$task_id" "$pending_request" "$device_pool") || {
+            SCHEDULER_WAIT_CAPACITY=$assigned
             scheduler_plan_defer no_free_device
             return
         }
