@@ -118,6 +118,7 @@ pto-task --device 3 --run "python train.py --device 3"
 pto-task --version
 task-submit --run "pytest tests/"
 task-submit --list
+task-submit --list --all
 pto-task --status <task-id>
 task-submit --log <task-id>
 task-submit --wait <task-id>
@@ -134,6 +135,13 @@ their own ID. Copy the full ID from submission, `--list` or `--find` into
 `--kill`, `--log`, `--wait` or `--status`. Existing `task_...` IDs remain valid.
 Use the submission timestamp for the year and `--list` for queue order.
 IDs can be reused after records expire.
+
+`--list` keeps the scheduler's order and shows running commands on their own
+line. Remaining time uses the limit applied at launch when available. The
+first five pending jobs include the latest wait reason and a separate
+command line. Later jobs stay visible on one line each. Use `--list --all`
+to expand them. Queue positions are for display only. Use `--find` for
+scripts, since the list abbreviates long commands.
 
 Run `task-submit --why <full-id>` to inspect the latest dispatch decision.
 The daemon records up to 128 waiting tasks per snapshot, including the
@@ -421,7 +429,8 @@ day directories. Pending and running work stays in place. Failed accounting
 leaves the task available for a retry. The independent usage sampling retention
 is unchanged.
 
-`--list` shows up to 20 local completions without scanning archives.
+`--list` shows the last three local completions on one line each.
+`--list --all` shows up to 20. Neither scans archives.
 `--status`, `--wait` and `--log` resolve archived IDs directly. Use
 `systemctl list-timers pto-task-clean.timer` to see the next run and
 `journalctl -u pto-task-clean.service` for results.
@@ -456,7 +465,7 @@ all priority ordering and prevents new emergency grants.
 #### Individual task boosts
 
 Only root can move one or more pending requests to the front or undo that move.
-Copy IDs from the Pending section of `task-submit --list`. For a staged job,
+Copy IDs from the queue section (`排队中` or `后续排队`) of `task-submit --list`. For a staged job,
 use the published device child's ID.
 
 ```bash

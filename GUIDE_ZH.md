@@ -382,7 +382,8 @@ task-submit --device auto --run 'python train.py -d $TASK_DEVICE'
 ## 查看
 
 ```bash
-task-submit --list                  # 所有任务
+task-submit --list                  # 运行、排队和最近 3 条完成记录
+task-submit --list --all            # 展开全部排队任务，显示最近 20 条完成记录
 task-submit --status <task-id>      # 单个任务状态
 task-submit --why <task-id>         # 查看排队原因和关联任务
 task-submit --log <task-id>         # 任务日志
@@ -400,7 +401,9 @@ task-submit --find "<子串>"          # 按完整命令匹配，只输出 task-
 可传父任务或设备子任务 ID。每次快照最多保留 128 条等待记录。调度器停止或快照超过
 15 秒时会提示原因，尚无判断时显示“等待调度器评估”。不估算启动时间。
 
-脚本里请用 `--find` 定位任务。`--list` 会截短长命令，已完成的父任务保留命令首尾，省略中间部分。
+运行中的任务单独一行显示命令。剩余时限按启动时生效的上限计算，缺少记录时显示“—”。
+排队区按调度顺序列出全部任务，前 5 条带主要原因和单独的命令行，第 6 条起每条一行。
+序号只用于阅读。长命令保留首尾，脚本里请用 `--find` 按完整命令匹配。
 
 `task-submit --devices status` 会分别显示运行时 `available_devices`、服务器静态
 `AVAILABLE_DEVICES`、自动探测结果、`TASKQUEUE_DEVICE_POOL`，以及从当前目录向上
@@ -509,7 +512,7 @@ root 安装默认启用 `pto-task-clean.timer`，按服务器本地时间每天 
 - 早于本地今天零点完成的记录及日志按 ID 中的日期归档。新 ID 使用 `state/archive/MMDD/`，旧 ID 仍使用 `state/archive/YYYYMMDD/`。
   过期按完成记录发布时间计算，每天按 24 小时计。
   日志和状态目录应位于同一文件系统。跨盘移动失败时保留原件并报错。
-- `--list` 仅列当前目录最近 20 条完成记录。归档后仍可按 ID 使用 `--status`、`--log` 和 `--wait`。
+- `--list` 默认列出当前目录最近 3 条完成记录，每条一行。`--list --all` 最多列 20 条。归档后仍可按 ID 使用 `--status`、`--log` 和 `--wait`。
 - 过期清理覆盖当前及归档记录、对应日志、过期孤立任务日志和空日期目录。
   不清理排队或运行中的任务。父子任务在父任务结束后统一处理。用量入账失败时保留记录供重试。
 - 用 `systemctl list-timers pto-task-clean.timer` 查看下次运行时间，
@@ -601,7 +604,7 @@ sudo task-submit --emergency revoke alice              # 处置结束即撤销
 
 #### 应急置顶
 
-若只需调整个别任务，管理员可从 `task-submit --list` 的 Pending 区复制一个或多个任务 ID，
+若只需调整个别任务，管理员可从 `task-submit --list` 的排队区复制一个或多个任务 ID，
 按给定顺序移到紧急队列之后的最前面，无需开通账号权限。
 
 ```bash
@@ -638,7 +641,7 @@ sudo task-submit --priority revoke alice             # 立即撤销
 重新读取：授权即时生效、到期自动失效，不需要重启 daemon。授权有效期内不能
 延长，必须等它过期后重新授权（或先 revoke 再重新授权）。
 
-`task-submit --list` 的 Pending 区在紧急任务之后列出优先任务，以 `[优先 #1]` 标出优先队首，普通任务列在其后。
+`task-submit --list` 的排队区在紧急任务之后列出优先任务，以 `[优先 #1]` 标出优先队首，普通任务列在其后。
 
 置顶任务之后的优先队列按取得优先资格的时间排序。普通任务等满阈值时进入队尾。已获授权的用户在提交时进入，
 排队期间获得授权的任务从授权时进入。两种资格都适用时取较早时间；同时取得资格时按提交时间、任务 ID 排序。
@@ -649,7 +652,7 @@ sudo task-submit --priority revoke alice             # 立即撤销
 固定卡池或同组约束确定无法满足的请求会退出队列，任务日志记录原因。设为 `PRIORITY_AGING_SECONDS=0`
 可关闭授权优先和等待晋级。
 
-`task-submit --list` 的 Done 耗时从实际启动算到完成。没有记录启动时间的任务显示 `—`。
+`task-submit --list` 的完成任务耗时从实际启动算到完成。没有记录启动时间的任务显示 `—`。
 
 ## 时间参数
 

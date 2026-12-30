@@ -329,7 +329,7 @@ class QueueEdges(StagingFixture):
         (self.config.parent / "submit-limits.toml").write_text(
             "[default]\nenabled=true\nmax_submits_per_minute=2\nmax_pending=4\n"
         )
-        header = self.call("--list").split("\n\n", 1)[0].splitlines()
+        header = self.call("--list").rsplit("\n\n", 1)[-1].splitlines()
         self.assertEqual(len(header), 8)
         self.assertEqual(header[0], "=== 配置 ===")
         self.assertEqual(header[1], "  任务并发 │ 最大并发：8           8 卡并发：不限")
@@ -353,12 +353,12 @@ class QueueEdges(StagingFixture):
         self.assertRegex(listing, r"已预约：未知 +剩余额度：未知")
         self.assertIn("提交限制 │ 关闭", listing)
         self.assertIn("  日志清理 │ 关闭", listing.splitlines())
-        self.assertNotIn("=== Memory ===", listing)
+        self.assertNotIn("\n预加载\n", listing)
         with self.config.open("a") as f:
             f.write("MEMORY_BUDGET=bad\n")
         listing = self.call("--list")
         self.assertIn("内存预算配置异常", listing)
-        self.assertIn("=== Pending ===", listing)
+        self.assertIn("排队中", listing)
 
     def test_quoted_working_directory(self):
         self.start_daemon()

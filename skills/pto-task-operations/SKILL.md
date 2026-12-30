@@ -85,6 +85,7 @@ in the source repository.
 ## Common commands
 
 - Use `task-submit --why TASK_ID` for the latest scheduling decision. Copy the full ID. A stale snapshot cannot explain a current wait.
+- The list details the first five pending jobs and shows three completions. Use `task-submit --list --all` to expand pending jobs and see up to 20 completions.
 - Inspect jobs with `task-submit --list`, `--status TASK_ID`, or `--log TASK_ID`. Use `--cancel TASK_ID` for a pending task and `--kill TASK_ID` for a running task.
 - The default requested runtime is 300 seconds. Check the host cap and scheduling policy in `--list` before choosing `--max-time`; a positive host cap also applies to `--max-time 0`.
 - Use `--device-usage TASK_ID` or `--stats` for usage. See `task-submit --help` for other options and the repository’s `GUIDE_ZH.md` for scheduling, device pools, and administration.

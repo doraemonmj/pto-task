@@ -171,10 +171,10 @@ printf 'STATE_DIR="%s"\n' "$TEST_ROOT" > "$list_conf"
 ln -s "$PRIORITY_FILE" "$TEST_ROOT/taskqueue-priority.conf"
 list_pending_rows() {
     TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list |
-        awk '/=== Pending ===/{pending=1;next} /=== Running ===/{pending=0}
-             pending && $1 ~ /^task_/ {
+        awk '/^排队中$/{pending=1;next} /^最近完成$/{pending=0}
+             pending && $2 ~ /^task_/ {
                  rank = match($0, /\[优先 #[0-9]+\]/) ? substr($0, RSTART, RLENGTH) : "-"
-                 print $1, rank
+                 print $2, rank
              }'
 }
 assert_eq "$(printf '%s\n' "$T2 [优先 #1]" "$T3 [优先 #2]" "$T1 -")" \

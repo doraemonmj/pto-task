@@ -81,10 +81,11 @@ class TaskHistory(QueueFixture):
         self.create(self.state / "done" / (self.task + "2"),
                     'SUBMIT_USER=done\nCOMMAND=npu-lock 3 -- echo last=4\nEXIT_CODE=7\n', 0)
         output = self.cli("--list")
-        self.assertIn(f"[user={actual}] [NPU:0,1] echo a=b=c", output)
-        self.assertIn(f"[user={actual}] echo second", output)
-        self.assertIn("[user=test] [NPU:2] echo value=3", output)
-        self.assertIn("[user=done] echo last=4", output)
+        self.assertRegex(output, rf"{self.task} +{actual} +\S+ +卡0,1 [^\n]+\n +└─ echo a=b=c")
+        self.assertRegex(output, rf"{self.child} +{actual} +[^\n]+\n +└─ echo second")
+        self.assertRegex(output, r"test +— +卡2 +—\n +└─ echo value=3")
+        self.assertRegex(output, r"done +— +exit=7 +\S+ 前 +echo last=4")
+        self.assertNotIn("ignored", output)
         self.assertNotIn("npu-lock", output)
 
     def test_short_and_legacy_history_coexist(self):
@@ -153,16 +154,16 @@ class TaskHistory(QueueFixture):
             device_finish="2026-12-24T09:58:01+08:00",
         )
         self.create(stage / "history" / self.task, json.dumps(parent), 0)
-        done = self.cli("--list").split("=== Done (recent 20) ===")[1]
+        self.env["COLUMNS"] = "144"
+        done = self.cli("--list").split("\n最近完成\n")[1].split("\n\n")[0]
         self.assertNotIn(child, done)
         self.assertNotIn("exit=0", done)
-        self.assertEqual(len(done.strip().splitlines()), 2)
-        row = next(line for line in done.splitlines() if line.startswith("  " + self.task + " "))
-        self.assertRegex(row, r"\d+s\s+1m3s\s+ok\s+\[user=alice\] \[父任务\] bash /data/")
-        self.assertEqual(len(row.split("[父任务] ")[1]), 80)
+        self.assertEqual(len(done.splitlines()), 3)  # header and two single-line entries
+        row = next(line for line in done.splitlines() if line.startswith(self.task + " "))
+        self.assertRegex(row, r"alice +1m3s +成功 \[父任务\] +\d+s 前 +bash /data/")
         self.assertIn("...", row)
         self.assertTrue(row.endswith("final/job.sh --batch 3"))
-        self.assertRegex(done, r"1m0s\s+exit=17\s+\[user=")
+        self.assertRegex(done, r"1m0s\s+exit=17\s+\d+s 前")
         status = self.cli("--status", self.task)
         self.assertIn(child, status)
         self.assertIn(command, status)
@@ -179,11 +180,10 @@ class TaskHistory(QueueFixture):
         )
         path = self.create(self.state / "staging/history" / self.task, json.dumps(parent), 0)
         output = self.cli("--list")
-        self.assertIn("[父任务] [prepare_cleanup_failed] run", output)
-        self.assertRegex(output, r"\d+s {8}—  exit=1\s+\[user=alice\]")
+        self.assertRegex(output, r"alice +— +exit=1 \[父任务\] \[prepare_cleanup_failed\] +\d+s 前 +run")
         parent.update(child="", code=124, reason="memory_timeout")
         path.write_text(json.dumps(parent))
-        self.assertRegex(self.cli("--list"), r"—\s+exit=124\s+\[user=alice\] \[父任务\] \[memory_timeout\]")
+        self.assertRegex(self.cli("--list"), r"alice +— +exit=124 \[父任务\] \[memory_timeout\]")
 
     def test_staged_across_dates(self):
         self.check_staged_across_dates()
@@ -434,9 +434,9 @@ class TaskHistory(QueueFixture):
             )
         self.assertIn("NPU 使用统计", self.cli("--stats", limit=True))
         rows = (
-            self.cli("--list", limit=True)
-            .split("=== Done (recent 20) ===")[1]
-            .splitlines()
+            self.cli("--list", "--all", limit=True)
+            .split("\n最近完成\n")[1].split("\n\n")[0]
+            .splitlines()[1:]
         )
         self.assertEqual(
             [r.split()[0] for r in rows if r.strip()],

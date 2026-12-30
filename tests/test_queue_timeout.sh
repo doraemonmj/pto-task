@@ -35,12 +35,12 @@ START_TIME=2026-01-01T10:30:00Z
 FINISH_TIME=2026-01-01T10:30:18Z
 EXIT_CODE=0
 EOF
-submitter_tag="[user=$(id -un)]"
+submitter=$(id -un)
 TASKQUEUE_CONF="$TEST_ROOT/config/taskqueue.conf" bash "$REPO_DIR/task-submit.sh" --list > "$TEST_ROOT/list.out"
 grep -Fxq '  运行时长 │ 默认上限：3 分钟' "$TEST_ROOT/list.out"
 grep -Fxq '           │ 例外用户：alice（60 分钟）、bob（不限时）' "$TEST_ROOT/list.out"
-grep -F "$queue_id" "$TEST_ROOT/list.out" | grep -Fq "$submitter_tag"
-grep -F "$listed_running" "$TEST_ROOT/list.out" | grep -Fq '[user=sample-user]'
+grep -F "$queue_id" "$TEST_ROOT/list.out" | grep -Fq "  $submitter  "
+grep -F "$listed_running" "$TEST_ROOT/list.out" | grep -Fq '  sample-user  '
 grep -F "$done_id" "$TEST_ROOT/list.out" | grep -Eq '[[:space:]]18s[[:space:]]'
 if grep -Fq -e "$queue_id.env" -e "$listed_running.env" "$TEST_ROOT/list.out"; then
     echo 'error: environment snapshot appeared as a task' >&2
@@ -53,7 +53,7 @@ if timeout 8 bash -c 'TASKQUEUE_CONF="$1" bash "$2" --timeout 1 --wait "$3"' \
     echo 'error: pending task did not time out' >&2
     exit 1
 fi
-grep -Fq "等待任务执行: $queue_id $submitter_tag" "$TEST_ROOT/queue.out"
+grep -Fq "等待任务执行: $queue_id [user=$submitter]" "$TEST_ROOT/queue.out"
 grep -Fq '排队等待超时 (1s)' "$TEST_ROOT/queue.out"
 [[ ! -e "$STATE_DIR/pending/$queue_id" && ! -e "$STATE_DIR/pending/$queue_id.env" ]]
 

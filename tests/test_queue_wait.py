@@ -96,6 +96,12 @@ class QueueWaitTests(QueueFixture):
         self.assertEqual(client.wait(timeout=5), 0)
         self.wait_for(lambda: "并发已满" in self.why(pending))
         self.assertIn("运行阶段", self.why(running))
+
+        def listing():
+            return subprocess.check_output(["bash", REPO / "task-submit.sh", "--list"],
+                                           env=self.env, cwd=self.root, text=True, timeout=5)
+
+        self.assertRegex(listing(), rf"{pending} .*并发已满")
         path = self.state / "monitor.json"
         value = json.loads(path.read_text())
         value["observed_monotonic_ns"] = time.monotonic_ns() - 20_000_000_000
@@ -104,4 +110,8 @@ class QueueWaitTests(QueueFixture):
         self.daemon.wait(timeout=8)
         monitor.atomic_json(path, value)
         self.assertIn("已过期", self.why(pending))
+        expired = listing()
+        self.assertIn("已过期", expired)
+        self.assertNotIn("并发已满", expired)
+        self.assertNotIn("空闲 ", expired)
         self.assertNotIn("_waits", monitor.query(path, include_waits=True)[0])
