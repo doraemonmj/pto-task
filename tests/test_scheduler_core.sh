@@ -229,7 +229,7 @@ run_dynamic_module_case() {
     mkdir -p "$app/schedulers" "$config_dir" "$logs" "$fake_bin" \
         "$state"/{pending,running,done,locks,kill,fifo,usage}
     chmod 1777 "$state"/{pending,locks,kill,fifo}
-    cp "$REPO_DIR/task-daemon.sh" "$app/task-daemon.sh"
+    cp "$REPO_DIR/"{task-daemon.sh,daemon_log.py} "$app/"
     cp "$REPO_DIR/schedulers/_core.sh" "$app/schedulers/_core.sh"
     cp "$REPO_DIR/schedulers/"{_priority,_runtime_caps,_task_ids}.sh "$app/schedulers/"
     cat > "$app/schedulers/future_policy.sh" <<'EOF'

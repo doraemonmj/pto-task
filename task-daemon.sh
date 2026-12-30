@@ -158,7 +158,7 @@ stage_tick() {
     stage_daemon tick --budget "$MEMORY_BUDGET" --slots "$MAX_STAGING_CONCURRENT" \
         --submit-limits "$SUBMIT_LIMITS_FILE" \
         --mode "$TASK_EXECUTION_MODE" --grace "$KILL_GRACE" \
-        --cleanup-grace "$PREPARE_CLEANUP_GRACE" "${flags[@]}" <<<"$order" 2>>"$LOG_FILE"
+        --cleanup-grace "$PREPARE_CLEANUP_GRACE" "${flags[@]}" <<<"$order" 2>&4
 }
 IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
 
@@ -716,6 +716,7 @@ reconcile_running() {
 
 # run one task
 run_task() {
+    local log_dropped=0
     local task_id="$1" hard_cap="$2"
     if [[ -n "${dispatch_fd:-}" ]]; then exec {dispatch_fd}<&-; fi
 
@@ -935,7 +936,7 @@ run_task() {
                 LD_LIBRARY_PATH="$cann/lib64:$cann/lib64/plugin/opskernel:$cann/lib64/plugin/nnengine:$driver:$driver/common:$driver/driver" \
                 /usr/bin/python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py" run "$CONFIG_DIR/aic-frequencies.conf" \
                 "$FREQ_MHZ" "$DEVICE" "$SUBMIT_USER" "$TASK_EXECUTION_MODE" \
-                3< <(printf '%s\0' "$exec_cmd" "${env_args[@]}") < "$stdin_src" > "$task_log" 2>&1 &
+                3< <(printf '%s\0' "$exec_cmd" "${env_args[@]}") < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
             ;;
         HwHiAiUser)
             # 保留提交用户 UID，HwHiAiUser 只提供 NPU 访问权限。
@@ -954,14 +955,14 @@ run_task() {
                 group_csv="${user_groups// /,}"
                 setsid setpriv --reuid "$SUBMIT_USER" --regid "$primary_gid" \
                     --groups "$group_csv" -- env "${env_args[@]}" /bin/bash -c "$exec_cmd" \
-                    < "$stdin_src" > "$task_log" 2>&1 &
+                    < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
             else
-                setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" < "$stdin_src" > "$task_log" 2>&1 &
+                setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
             fi
             ;;
         root)
             log "exec: $task_id configured for root execution (submitted by $SUBMIT_USER)"
-            setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" < "$stdin_src" > "$task_log" 2>&1 &
+            setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
             ;;
     esac
     local task_pid=$!
@@ -1062,12 +1063,33 @@ EOF
     CURRENT_JOBS=$((CURRENT_JOBS - 1))
 }
 
-log() {
-    # 简易日志轮转：超过 1MB 保留最近 500 行
-    if [[ -f "$LOG_FILE" ]] && (( $(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0) > 1048576 )); then
-        tail -500 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+# Only daemon diagnostics may be dropped. fd 4 is the nonblocking write end
+# of a bounded pipe. Keep a spare reader on fd 5 so a dead logger cannot
+# deliver SIGPIPE to the scheduler or to an existing task supervisor.
+start_logger() {
+    exec 4> >(exec /usr/bin/python3 -I -B -S "$SCRIPT_DIR/daemon_log.py" "$LOG_FILE" 7<&-)
+    logger_pid=$!
+    if ! exec 5</proc/self/fd/4 ||
+       ! /usr/bin/python3 -I -B -S -c 'import os; os.set_blocking(1, False)' >&4; then
+        exec 4>/dev/null 5</dev/null
+        echo "warning: daemon diagnostics unavailable" >&2
     fi
-    echo "[$(date -Iseconds)] $*" >> "$LOG_FILE"
+    logger_retry=$((SECONDS + 5))
+}
+
+log() {
+    # Keep each record below Linux PIPE_BUF, even for four-byte UTF-8 text.
+    local message="$*" prefix="" stamp
+    if (( log_dropped )); then prefix="[logger] dropped $log_dropped records (pipe full) "; fi
+    if (( $# == 0 && log_dropped == 0 )); then return 0; fi
+    if (( ${#message} > 960 )); then message="${message:0:957}..."; fi
+    printf -v stamp '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+    if printf '[%s:%s] %s%s\n' "${stamp:0:-2}" "${stamp: -2}" "$prefix" "$message" 2>/dev/null >&4; then
+        log_dropped=0
+    elif (( $# )); then
+        log_dropped=$((log_dropped + 1))
+    fi
+    return 0
 }
 
 # Claim and launch a task selected by the active scheduler. Policy modules do
@@ -1082,7 +1104,7 @@ start_pending_task() {
     if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
         # A timeout or cancellation is settled by the next serial stage tick.
         # A broken handoff cannot be retried by reading weights on a device.
-        stage_daemon check "$task_id" 2>>"$LOG_FILE" || {
+        stage_daemon check "$task_id" 2>&4 || {
             if (( $? == 2 )); then
                 scheduler_reject_pending_task "$task_file" "$task_id" "invalid staging manifest"
             fi
@@ -1300,6 +1322,13 @@ echo $$ > "$PID_FILE"
 mkdir -p "$FIFO_DIR"
 chmod 1777 "$FIFO_DIR" 2>/dev/null
 
+log_dropped=0
+logger_retry=0
+logger_pid=$PTO_INHERITED_LOGGER
+unset PTO_INHERITED_LOGGER
+if [[ -z "$reload_nonce" || ! "$logger_pid" =~ ^[0-9]+$ || ! -p /proc/self/fd/4 || ! -p /proc/self/fd/5 ]]; then
+    start_logger
+fi
 log "task-daemon started (pid=$$)"
 log "scheduler loaded: mode=$SCHEDULER_MODE api=$SCHEDULER_MODULE_API_VERSION priority_aging=$PRIORITY_AGING_SECONDS"
 log "device groups: ${DEVICE_GROUPS:-<none>}"
@@ -1575,7 +1604,7 @@ reload_between_ticks() {
             preflight_request=$request
             timeout -k 2s 50s /bin/bash -c '
                 /bin/bash -n "$1" && exec /bin/bash "$1" --check-live-reload "$2" "$3"
-            ' _ "$DAEMON_SCRIPT" "$STATE_DIR" "$LOGS_DIR" >>"$LOG_FILE" 2>&1 &
+            ' _ "$DAEMON_SCRIPT" "$STATE_DIR" "$LOGS_DIR" >&4 2>&1 &
             preflight_pid=$!
             break
         done
@@ -1607,6 +1636,7 @@ reload_between_ticks() {
         nonce=${nonce%.pending.env}
         log "activating installed scheduler in place (pid=$$)"
         exec {dispatch_fd}<&-
+        export PTO_INHERITED_LOGGER="$logger_pid"
         exec /bin/bash "$DAEMON_SCRIPT" --live-reload-v3 "$nonce" "${JOB_PIDS[@]}"
     fi
     exec 7<&-
@@ -1619,6 +1649,14 @@ if [[ -n "$reload_nonce" ]]; then
     exec 7<&-
 fi
 while $RUNNING; do
+    if (( SECONDS >= logger_retry )); then
+        logger_retry=$((SECONDS + 5))
+        if ! kill -0 "$logger_pid" 2>/dev/null; then
+            start_logger
+            log "diagnostic writer restarted"
+        fi
+    fi
+    if (( log_dropped )); then log; fi
     if [[ "$live_reload" == true ]]; then reload_between_ticks; fi
     reap_jobs
     process_client_losses
