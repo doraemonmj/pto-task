@@ -288,9 +288,9 @@ append_lifecycle_result() {
     while IFS='=' read -r key value; do
         case "$key" in
             FREQ_MHZ|CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID|STAGE_CLAIM|STAGE_MAX_TIME)
-                printf '%s=%s\n' "$key" "$value" >> "$result" ;;
+                printf '%s=%s\n' "$key" "$value" >> "$result" || return 1 ;;
         esac
-    done < "$RUNNING_DIR/$task_id"
+    done < "$RUNNING_DIR/$task_id" || return 1
     if [[ -f "$KILL_DIR/$task_id" ]]; then
         reason=$(read_field CANCEL_REASON "$KILL_DIR/$task_id" || true)
         case "$reason" in client_lost|signal|user_cancel|device_timeout) ;; *) reason=user_cancel ;; esac
@@ -303,7 +303,7 @@ write_reject() {
     local task_id="$1"
     local reason="$2"
     local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
-    cat > "$result_file" <<EOF
+    cat > "$result_file" <<EOF || return 1
 SUBMIT_USER=$SUBMIT_USER
 SUBMIT_TIME=$SUBMIT_TIME
 COMMAND=$COMMAND
@@ -322,7 +322,7 @@ FINISH_TIME=$(date -Iseconds)
 EXIT_CODE=${3:-126}
 ACCOUNTING_STATE=not_started
 EOF
-    append_lifecycle_result "$task_id" "$result_file"
+    append_lifecycle_result "$task_id" "$result_file" || return 1
     echo "$reason" > "$LOGS_DIR/${task_id}.log"
     chmod 644 "$LOGS_DIR/${task_id}.log"
     # done/ is the client completion notification. Publish a fully written,
@@ -653,7 +653,7 @@ finalize_interrupted() {
     policy_env_pool=$(read_field DEVICE_POLICY_ENV_POOL "$rf" || true)
     global_pool=$(read_field DEVICE_GLOBAL_POOL "$rf" || true)
     global_pool_source=$(read_field DEVICE_GLOBAL_POOL_SOURCE "$rf" || true)
-    cat > "$result_file" <<EOF
+    cat > "$result_file" <<EOF || return 1
 SUBMIT_USER=$submit_user
 SUBMIT_TIME=$submit_time
 COMMAND=$command
@@ -672,7 +672,7 @@ START_TIME=$start_time
 FINISH_TIME=$(date -Iseconds)
 EXIT_CODE=$exit_code
 EOF
-    append_lifecycle_result "$task_id" "$result_file"
+    append_lifecycle_result "$task_id" "$result_file" || return 1
     [ -f "$LOGS_DIR/${task_id}.log" ] && echo "[taskqueue] 任务被中断（daemon 停止或重启）" >> "$LOGS_DIR/${task_id}.log"
     chmod 644 "$result_file" && mv -f "$result_file" "$DONE_DIR/$task_id" || return 1
     rm -f "$rf" "$RUNNING_DIR/${task_id}.env" "$FIFO_DIR/${task_id}" "$LOGS_DIR/${task_id}.sh"
@@ -715,6 +715,33 @@ reconcile_running() {
     done
 }
 
+# Uses the per-task locals of run_task, including the original exit code.
+publish_finished_task() {
+    local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
+    cat > "$result_file" <<EOF || return 1
+SUBMIT_USER=$SUBMIT_USER
+SUBMIT_TIME=$SUBMIT_TIME
+COMMAND=$COMMAND
+DEVICE=$DEVICE
+DEVICE_REQUEST_RAW=$DEVICE_REQUEST_RAW
+DEVICE_REQUEST_ORIGIN=$DEVICE_REQUEST_ORIGIN
+DEVICE_SEQUENCE_SOURCE=$DEVICE_SEQUENCE_SOURCE
+DEVICE_POLICY_CONF=$DEVICE_POLICY_CONF
+DEVICE_POLICY_WHITELIST=$DEVICE_POLICY_WHITELIST
+DEVICE_POLICY_BLACKLIST=$DEVICE_POLICY_BLACKLIST
+DEVICE_POLICY_IGNORE_WHITELIST=$DEVICE_POLICY_IGNORE_WHITELIST
+DEVICE_POLICY_ENV_POOL=$DEVICE_POLICY_ENV_POOL
+DEVICE_GLOBAL_POOL=$DEVICE_GLOBAL_POOL
+DEVICE_GLOBAL_POOL_SOURCE=$DEVICE_GLOBAL_POOL_SOURCE
+START_TIME=$start_iso
+FINISH_TIME=$finish_iso
+EXIT_CODE=$exit_code
+LOG_FILE=$task_log
+EOF
+    append_lifecycle_result "$task_id" "$result_file" || return 1
+    chmod 644 "$result_file" && mv -f "$result_file" "$DONE_DIR/$task_id" || return 1
+}
+
 # run one task
 run_task() {
     local log_dropped=0
@@ -729,7 +756,10 @@ run_task() {
     # 写在函数第一行而不是与 TASK_PID 并排：这样连"run_task 在 exec 出 leader
     # 之前就挂掉"的窗口也被覆盖——那种 running 文件没有 TASK_PID，旧逻辑会永远
     # 跳过它，设备再也回不来。
-    echo "RUN_TASK_PID=$BASHPID" >> "$RUNNING_DIR/$task_id"
+    if ! echo "RUN_TASK_PID=$BASHPID" >> "$RUNNING_DIR/$task_id"; then
+        log "cannot register supervisor for $task_id, refusing launch"
+        return 1
+    fi
     # Monitor-only identity: a recycled PID must not authenticate an allocation.
     # /proc stat's comm field can contain spaces/parentheses; split after it.
     local monitor_proc_stat monitor_proc_fields
@@ -860,19 +890,20 @@ run_task() {
 
     # 构建执行脚本（避免多层 bash -c 引号嵌套）
     local task_script="$LOGS_DIR/${task_id}.sh"
-    {
-        echo '#!/bin/bash'
-        # cd to working directory
-        if [ -n "$WORK_DIR" ]; then
-            printf 'cd -- %q || exit 125\n' "$WORK_DIR"
-        fi
-        # 写入原始命令（无需转义，直接写入脚本文件）
-        if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
-            echo 'touch "$TASK_STAGE_DIR/locked" || exit 125'
-        fi
-        echo "$COMMAND"
-    } > "$task_script"
-    chmod 644 "$task_script"
+    local script_text=$'#!/bin/bash\n' work_line
+    if [[ -n "$WORK_DIR" ]]; then
+        printf -v work_line 'cd -- %q || exit 125\n' "$WORK_DIR"
+        script_text+="$work_line"
+    fi
+    if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
+        script_text+=$'touch "$TASK_STAGE_DIR/locked" || exit 125\n'
+    fi
+    # Never run a truncated command if a write or close failed.
+    if ! cat > "$task_script" <<< "$script_text$COMMAND" || ! chmod 644 "$task_script"; then
+        rm -f -- "$task_script"
+        write_reject "$task_id" "error: cannot write task script"
+        return 1
+    fi
 
     # The outer lock owns the allocation. Legacy nested calls inherit it.
     local exec_cmd="bash '$task_script'"
@@ -905,8 +936,11 @@ run_task() {
     fi
 
     local task_log="$LOGS_DIR/${task_id}.log"
-    touch "$task_log"
-    chmod 644 "$task_log"
+    if ! touch "$task_log" || ! chmod 644 "$task_log"; then
+        rm -f -- "$task_script"
+        write_reject "$task_id" "error: cannot create task log"
+        return 1
+    fi
 
     # 交互式 stdin: 创建 FIFO 供客户端写入
     local fifo_path="$FIFO_DIR/$task_id"
@@ -1039,29 +1073,15 @@ run_task() {
 
     log "done: $task_id (exit=$exit_code)"
 
-    local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
-    cat > "$result_file" <<EOF
-SUBMIT_USER=$SUBMIT_USER
-SUBMIT_TIME=$SUBMIT_TIME
-COMMAND=$COMMAND
-DEVICE=$DEVICE
-DEVICE_REQUEST_RAW=$DEVICE_REQUEST_RAW
-DEVICE_REQUEST_ORIGIN=$DEVICE_REQUEST_ORIGIN
-DEVICE_SEQUENCE_SOURCE=$DEVICE_SEQUENCE_SOURCE
-DEVICE_POLICY_CONF=$DEVICE_POLICY_CONF
-DEVICE_POLICY_WHITELIST=$DEVICE_POLICY_WHITELIST
-DEVICE_POLICY_BLACKLIST=$DEVICE_POLICY_BLACKLIST
-DEVICE_POLICY_IGNORE_WHITELIST=$DEVICE_POLICY_IGNORE_WHITELIST
-DEVICE_POLICY_ENV_POOL=$DEVICE_POLICY_ENV_POOL
-DEVICE_GLOBAL_POOL=$DEVICE_GLOBAL_POOL
-DEVICE_GLOBAL_POOL_SOURCE=$DEVICE_GLOBAL_POOL_SOURCE
-START_TIME=$start_iso
-FINISH_TIME=$(date -Iseconds)
-EXIT_CODE=$exit_code
-LOG_FILE=$task_log
-EOF
-    append_lifecycle_result "$task_id" "$result_file"
-    chmod 644 "$result_file" && mv -f "$result_file" "$DONE_DIR/$task_id" || return 1
+    # The supervisor owns this allocation until its exact result is visible.
+    # Retry here, never in the dispatch loop. Preserve the real finish time.
+    local finish_iso delay=1
+    finish_iso=$(date -Iseconds)
+    until publish_finished_task; do
+        log "result write failed for $task_id, retrying in ${delay}s"
+        sleep "$delay"
+        if (( delay < 8 )); then delay=$((delay * 2)); fi
+    done
     rm -f "$RUNNING_DIR/$task_id"
     CURRENT_JOBS=$((CURRENT_JOBS - 1))
 }
@@ -1377,11 +1397,44 @@ MONITOR_VERSION=${MONITOR_VERSION:-unknown}
 MONITOR_SEQ=0
 MONITOR_LAST_SECONDS=-2
 MONITOR_LAST_POLICY=""
+MONITOR_PID=""
 MONITOR_FAILED=0
 DISPATCH_PAUSED=0
 
+# A tmpfs heartbeat is independent of the snapshot's backing filesystem.
+# The boot UUID changes on every daemon start, including in-place upgrades.
+HEARTBEAT=""
+if [[ "$MONITOR_IDENTITY" =~ \"boot_id\":[[:space:]]*\"([a-f0-9-]{36})\" ]]; then
+    heartbeat_dir="/dev/shm/pto-task-${BASH_REMATCH[1]}"
+    if mkdir -m 755 -- "$heartbeat_dir" 2>/dev/null; then
+        HEARTBEAT="$heartbeat_dir/tick"
+        (umask 022; : > "$HEARTBEAT") || HEARTBEAT=""
+    fi
+fi
+
+drop_heartbeat() {
+    if [[ -n "$HEARTBEAT" ]]; then
+        rm -f -- "$HEARTBEAT"
+        rmdir -- "${HEARTBEAT%/*}" 2>/dev/null || :
+        HEARTBEAT=""
+    fi
+}
+
+record_tick() {
+    local uptime
+    [[ -n "$HEARTBEAT" ]] || return 0
+    IFS=' ' read -r uptime _ < /proc/uptime &&
+        printf '%s %s\n' "$$" "$uptime" > "$HEARTBEAT" || drop_heartbeat
+}
+
 publish_monitor() {
     [[ -n "$MONITOR_IDENTITY" ]] || return 0
+    if [[ -n "$MONITOR_PID" ]]; then
+        # One outstanding publication, even during uninterruptible I/O.
+        kill -0 "$MONITOR_PID" 2>/dev/null && return 0
+        wait "$MONITOR_PID" || log "warning: monitor snapshot publication failed"
+        MONITOR_PID=""
+    fi
     local maintenance=0 reserved_task="" reserved_devices="" policy output monitor_pool
     [[ -f "$MAINT_FILE" ]] && maintenance=1
     if [[ "$maintenance" == 0 && "$DISPATCH_PAUSED" == 0 && "${POOL_AWARE_RESERVATION_ACTIVE:-0}" == 1 ]]; then
@@ -1407,11 +1460,12 @@ publish_monitor() {
     # fallback. The monitor independently enumerates physical node IDs and can
     # flag a mismatch; it must not silently repair scheduler policy here.
     monitor_pool=$(scheduler_effective_pool "")
-    TASKQUEUE_WAIT_ROWS="${SCHEDULER_WAIT_ROWS:-}" timeout --kill-after=1s 1s python3 -I "$SCRIPT_DIR/monitor.py" publish "$MONITOR_IDENTITY" \
+    TASKQUEUE_HEARTBEAT="$HEARTBEAT" TASKQUEUE_WAIT_ROWS="${SCHEDULER_WAIT_ROWS:-}" python3 -I "$SCRIPT_DIR/monitor.py" publish "$MONITOR_IDENTITY" \
         "$STATE_DIR" "$MONITOR_VERSION" "$MONITOR_SEQ" "$SCHEDULER_MODE" "$MAX_CONCURRENT" \
         "$monitor_pool" "$DEVICE_GROUPS" \
         "$reserved_task" "$reserved_devices" "$maintenance" "$MONITOR_FAILED" "$DISPATCH_PAUSED" \
-        >/dev/null || log "warning: monitor snapshot publication failed"
+        >/dev/null 2>&4 4>&- 5<&- &
+    MONITOR_PID=$!
     return 0
 }
 
@@ -1639,6 +1693,7 @@ reload_between_ticks() {
         nonce=${nonce%.pending.env}
         log "activating installed scheduler in place (pid=$$)"
         exec {dispatch_fd}<&-
+        drop_heartbeat
         export PTO_INHERITED_LOGGER="$logger_pid"
         exec /bin/bash "$DAEMON_SCRIPT" --live-reload-v3 "$nonce" "${JOB_PIDS[@]}"
     fi
@@ -1652,6 +1707,7 @@ if [[ -n "$reload_nonce" ]]; then
     exec 7<&-
 fi
 while $RUNNING; do
+    record_tick
     if (( SECONDS >= logger_retry )); then
         logger_retry=$((SECONDS + 5))
         if ! kill -0 "$logger_pid" 2>/dev/null; then
@@ -1696,6 +1752,7 @@ while $RUNNING; do
 
     sleep "$POLL_INTERVAL"
 done
+drop_heartbeat
 
 # 等待子进程退出（最多 5s，之后 SIGKILL）
 for pid in "${JOB_PIDS[@]}"; do

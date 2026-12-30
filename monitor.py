@@ -11,6 +11,7 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import signal
 import sys
 import tempfile
 import time
@@ -66,11 +67,11 @@ def bounded_read(path, limit=MAX_BYTES):
         return data
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, generation=None):
     data = json.dumps(value, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode() + b'\n'
     if len(data) > MAX_BYTES and '_waits' in value:
         # Optional diagnostics must never displace the public snapshot.
-        return atomic_json(path, {k: v for k, v in value.items() if k != '_waits'})
+        return atomic_json(path, {k: v for k, v in value.items() if k != '_waits'}, generation=generation)
     if len(data) > MAX_BYTES:
         raise ValueError('snapshot exceeds size limit')
     fd, name = tempfile.mkstemp(prefix='.monitor-', dir=path.parent)
@@ -79,6 +80,10 @@ def atomic_json(path, value):
             stream.write(data)
             stream.flush()
             os.fchmod(stream.fileno(), 0o644)
+        # A late publisher from before an in-place reload must not replace
+        # the new generation's snapshot, even when the PID was preserved.
+        if generation and not Path(generation).is_file():
+            return
         os.replace(name, path)
     finally:
         if os.path.exists(name):
@@ -331,7 +336,7 @@ def publish(context, output, device_root=Path('/dev')):
                      boot_id=context['boot_id'], snapshot_seq=context['seq'], observed_at=utc(time.time()),
                      observed_monotonic_ns=time.monotonic_ns(), age_ms=0, daemon=context['daemon'],
                      kernel_boot_id=context['kernel_boot_id'], inventory_complete=False)
-    atomic_json(output, value)
+    atomic_json(output, value, generation=context.get('heartbeat'))
 
 
 def validate(value):
@@ -432,6 +437,29 @@ def invalidate(value, reason, stopped=False):
     value['summary']['occupying_users'] = None
 
 
+def heartbeat_age(value):
+    """Read a completed loop timestamp only from this live daemon's tmpfs directory."""
+    boot = value['boot_id']
+    if not isinstance(boot, str) or not re.fullmatch(r'[0-9a-f-]{36}', boot):
+        return None
+    daemon = value['daemon']
+    directory = Path('/dev/shm') / ('pto-task-' + boot)
+    try:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != daemon['uid'] or info.st_mode & 0o022:
+            return None
+        tick = bounded_read(directory / 'tick', 80)
+        if not re.fullmatch(rb'[0-9]+ [0-9]+\.[0-9]+\n', tick):
+            return None
+        pid, seconds = tick.split()
+        age = float(Path('/proc/uptime').read_text().split()[0]) - float(seconds)
+        if int(pid) == daemon['pid'] and age >= 0:
+            return int(age * 1000)
+    except (OSError, IndexError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def query(path, *, include_waits=False):
     try:
         value = json.loads(bounded_read(path))
@@ -454,7 +482,10 @@ def query(path, *, include_waits=False):
             invalidate(value, 'daemon_stopped', stopped=True)
             return value, 0 if age <= MAX_AGE_MS else 1
         if age > MAX_AGE_MS:
-            invalidate(value, 'snapshot_expired')
+            # A delayed publisher alone does not prove a blocked dispatch loop.
+            tick = heartbeat_age(value)
+            stalled = tick is not None and tick > MAX_AGE_MS
+            invalidate(value, 'scheduler_stalled' if stalled else 'snapshot_expired')
             return value, 1
         if include_waits and value['scheduler']['dispatching'] and isinstance(waits, dict):
             value['_waits'] = waits
@@ -492,6 +523,7 @@ def main():
         keys = ('state_dir', 'version', 'seq', 'mode', 'max_concurrent', 'pool', 'groups',
                 'reservation_task', 'reservation_devices', 'maintenance', 'scheduler_failed', 'dispatch_paused')
         context.update(zip(keys, sys.argv[3:]))
+        context["heartbeat"] = os.getenv("TASKQUEUE_HEARTBEAT")
         context["wait_rows"] = os.getenv("TASKQUEUE_WAIT_ROWS", "")
         for key in ('seq', 'max_concurrent'):
             context[key] = int(context[key])
@@ -499,6 +531,12 @@ def main():
             context[key] = context.get(key) == '1'
         app = Path(__file__).resolve().parent
         output = public_path(app) if app.name == 'app' else Path(context['state_dir']) / 'monitor.json'
+        # Bound the collector independently of the dispatch loop. One worker
+        # remains outstanding if the kernel cannot interrupt a storage request.
+        def expired(*_):
+            raise SystemExit(124)
+        signal.signal(signal.SIGALRM, expired)
+        signal.alarm(2)
         publish(context, output)
         return 0
     return 2
