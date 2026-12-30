@@ -127,7 +127,7 @@ pto-task --stats --days 7
 task-submit --devices status
 ```
 
-New task IDs have 13 characters, for example `1229_a7f3c92b`. The local
+New task IDs have 12 characters, for example `1229a7f3c92b`. The local
 month and day precede four hex digits from the allocator PID and four random
 hex digits. Ordinary jobs, staging parents and device children each get
 their own ID. Copy the full ID from submission, `--list` or `--find` into

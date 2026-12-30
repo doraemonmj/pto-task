@@ -59,7 +59,7 @@ class UsageReportTest(unittest.TestCase):
             for suffix in ('', '.log', '.parent', '.child'):
                 (day / (task + suffix)).write_text('SUBMIT_USER=alice\nDEVICE=0\n'
                     'START_TIME=2026-11-01T01:00:00+00:00\nFINISH_TIME=2026-11-01T02:00:00+00:00\n')
-            short = '1101_0000abcd'
+            short = '11010000abcd'
             (day.parent / '1101').mkdir()
             (day.parent / '1101' / short).write_text((day / task).read_text())
             db = usage.database(root / 'usage.sqlite3')

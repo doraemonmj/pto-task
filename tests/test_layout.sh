@@ -194,7 +194,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
 fi
 "$BIN_DIR/task-submit" 'true' >/dev/null
 "$BIN_DIR/pto-task" 'true' >/dev/null
-compgen -G "$INSTALL_ROOT/state/pending/[0-9]???_????????" >/dev/null
+compgen -G "$INSTALL_ROOT/state/pending/[0-9]???????????" >/dev/null
 
 # Task metadata is shared for queue listings, while environment snapshots stay
 # private, regardless of the submitting user's umask.
@@ -382,7 +382,7 @@ LOGS_DIR="$REPO_DIR/runtime/logs"
 MAX_CONCURRENT=1
 EOF
 "$REPO_DIR/task-submit.sh" 'true' >/dev/null
-compgen -G "$REPO_DIR/runtime/state/pending/[0-9]???_????????" >/dev/null
+compgen -G "$REPO_DIR/runtime/state/pending/[0-9]???????????" >/dev/null
 "$REPO_DIR/task-submit.sh" --stats --days 1 >/dev/null
 
 # A daemon-provided lock state must override submitted configuration.

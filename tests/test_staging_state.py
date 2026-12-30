@@ -43,7 +43,7 @@ class StateTests(unittest.TestCase):
                 scheduler.allocate_child(store, self.job)
         job = store.active_job(PARENT)
         child = job["child"]
-        self.assertRegex(child, r"^[0-9]{4}_[0-9a-f]{8}$")
+        self.assertRegex(child, r"^[0-9]{4}[0-9a-f]{8}$")
         claim = store.pending / f".{child}.task.tmp"
         self.assertTrue(claim.exists())
         with mock.patch.object(scheduler, "prepare"):

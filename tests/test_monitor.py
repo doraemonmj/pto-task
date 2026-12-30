@@ -83,7 +83,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_multicard_cpu_tasks_uid_dedup_and_overlap(self):
         self.task('task_a', '2,5', 'root')
-        self.task('1229_cafe1234', '9', 'root')
+        self.task('1229cafe1234', '9', 'root')
         self.task('task_cpu', 'none', self.user)
         self.task('task_wait', 'auto:2', 'nobody', 'pending')
         self.context.update(reservation_task='task_wait', reservation_devices='5,12')

@@ -306,8 +306,8 @@ assert_eq "$LATER $EARLIER" "$(ordered_basenames)" "equal timestamps use task ID
 
 # Mixed queues use one metadata batch, even when IDs are in reverse order.
 reset_case
-SHORT_FIRST=1231_ffffffff
-SHORT_LAST=0101_00000000
+SHORT_FIRST=1231ffffffff
+SHORT_LAST=010100000000
 make_task "$SHORT_FIRST"
 make_task "$SHORT_LAST"
 make_task "$OLD"
