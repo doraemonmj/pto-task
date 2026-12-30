@@ -483,6 +483,11 @@ sudo task-submit --clean --days 3   # 仅本次保留 3 天
 `state/locks/update-reservation.lock` 应为 root 所有、链接数为 1 的普通文件，权限为 `0666`。
 不要通过删除锁文件、放开整个状态目录权限或以 root 身份提交普通任务来排错。
 
+调度器将诊断信息通过有界管道交给独立进程写入和轮转。管道满时跳过诊断消息，
+恢复后在 `taskqueue.log` 记录跳过的条数。写入失败时可查看服务日志。超过 1 MiB
+时保留最近 500 行，最多 512 KiB。任务输出、任务状态和统计账本仍走各自的写入流程，
+这些文件所在的存储如果阻塞，任务启动或完成仍可能受影响。
+
 服务启动或重载异常时，检查 `journalctl -u pto-task.service` 和 `$LOGS_DIR/taskqueue.log`。
 自动更新的拉取、校验和部署结果可查 `journalctl -u pto-task-auto-update.service`。
 安装和激活详情见 `$LOGS_DIR/auto-update.log`。`LOGS_DIR` 以服务器的 `taskqueue.conf` 为准。

@@ -435,7 +435,7 @@ else:
     def test_daemon_integration_and_cpu_task_has_no_probes(self):
         app = self.root / 'app'
         app.mkdir()
-        for name in ('device_usage.py', 'monitor.py', 'npu_lock.sh', 'task_ids.py'):
+        for name in ('device_usage.py', 'daemon_log.py', 'monitor.py', 'npu_lock.sh', 'task_ids.py'):
             shutil.copy(REPO / name, app / name)
         shutil.copytree(REPO / 'schedulers', app / 'schedulers')
         (app / 'schedulers').chmod(0o755)
