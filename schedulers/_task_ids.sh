@@ -1,15 +1,15 @@
 # Shared by the client, scheduler and staged child allocator. Keep the ID
 # grammar in sync with task_ids.py. Locale-dependent ranges such as [a-f]
 # also accept accented letters in some locales. Use literal ASCII sets.
-QUEUE_TASK_ID_PATTERN='(task_[0123456789]{8}_[0123456789]{6}_[0123456789]+|[0123456789]{4}_[0123456789abcdef]{8})'
-QUEUE_SHORT_GLOB='[0123456789][0123456789][0123456789][0123456789]_'
+QUEUE_TASK_ID_PATTERN='(task_[0123456789]{8}_[0123456789]{6}_[0123456789]+|[0123456789]{4}[0123456789abcdef]{8})'
+QUEUE_SHORT_GLOB='[0123456789][0123456789][0123456789][0123456789]'
 QUEUE_SHORT_GLOB+='[0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef]'
 QUEUE_SHORT_GLOB+='[0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef]'
 
 queue_new_id() {
     # The PID may be reused or exceed 16 bits. The exclusive claim below
     # decides uniqueness. Bash RANDOM supplies 15 bits per draw.
-    printf -v candidate '%(%m%d)T_%04x%04x' -1 "$((BASHPID & 65535))" "$((RANDOM << 1 | RANDOM & 1))"
+    printf -v candidate '%(%m%d)T%04x%04x' -1 "$((BASHPID & 65535))" "$((RANDOM << 1 | RANDOM & 1))"
 }
 
 queue_reserve_id() {

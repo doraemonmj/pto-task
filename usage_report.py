@@ -82,7 +82,7 @@ def collect(db, state_dir, last_output=None, retention_days=30, now=None):
     tasks = sessions = 0
     current = (state_dir / 'done').glob('*')
     archive = state_dir / 'archive'
-    archived = chain(archive.glob('????????/task_*'), archive.glob('????/????_????????'))
+    archived = chain(archive.glob('????????/task_*'), archive.glob('????/????????????'))
     for path in chain(current, archived):
         if not RECORD.fullmatch(path.name) or path.is_symlink() or not path.is_file():
             continue

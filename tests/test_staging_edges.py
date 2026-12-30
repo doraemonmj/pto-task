@@ -249,7 +249,7 @@ class QueueEdges(StagingFixture):
         result = self.wait_phase(staged, "DONE")
         self.assertEqual((result["reason"], result["code"]), ("submission_denied", 75))
         self.assertFalse((self.root / "prepared-denied").exists())
-        self.assertFalse(list((self.state / "running").glob("[0-9]???_????????")))
+        self.assertFalse(list((self.state / "running").glob("[0-9]???????????")))
         self.assertFalse(list((self.state / "pending").glob("*")))
         policy.write_text(deny + f'[users."{pwd.getpwuid(os.getuid()).pw_name}"]\nmax_submits_per_minute=2\n')
         self.call("--no-device", "--run", "true")

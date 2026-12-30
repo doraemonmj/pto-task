@@ -88,7 +88,7 @@ class TaskHistory(QueueFixture):
         self.assertNotIn("npu-lock", output)
 
     def test_short_and_legacy_history_coexist(self):
-        short = "1231_a12b3456"
+        short = "1231a12b3456"
         self.job(short, 3, 7)
         self.job(self.task, 3, 17)
         before = self.cli("--stats")
@@ -104,7 +104,7 @@ class TaskHistory(QueueFixture):
     def test_short_cleanup_skips_year_folders_and_keeps_leap_day(self):
         unrelated = self.state / "archive/2026"
         unrelated.mkdir(parents=True)
-        task = "0229_a12b3456"
+        task = "0229a12b3456"
         self.job(task, 3)
         self.cli("--clean")
         self.assertIn("output " + task, self.cli("--log", task))
@@ -189,7 +189,7 @@ class TaskHistory(QueueFixture):
         self.check_staged_across_dates()
 
     def test_short_staged_across_new_year(self):
-        self.task, self.child = "1231_f00d1234", "0101_0001beef"
+        self.task, self.child = "1231f00d1234", "01010001beef"
         self.check_staged_across_dates()
 
     def check_staged_across_dates(self):

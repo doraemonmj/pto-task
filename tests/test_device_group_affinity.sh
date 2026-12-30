@@ -266,7 +266,7 @@ submit() {
 # the daemon will act on back out of the newest one.
 newest_pending_field() {
     local field="$1" newest
-    newest=$(ls -t "$STATE_DIR"/pending/[0-9]???_???????? 2>/dev/null | grep -v '\.env$' | head -1)
+    newest=$(ls -t "$STATE_DIR"/pending/[0-9]??????????? 2>/dev/null | grep -v '\.env$' | head -1)
     [[ -n "$newest" ]] || fail "no pending task file was written"
     read_field "$field" "$newest"
 }

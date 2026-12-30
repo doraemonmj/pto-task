@@ -2820,7 +2820,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_CYAN}%-13s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
+            printf "  ${C_CYAN}%-12s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
         done
         echo ""
     fi
@@ -2850,7 +2850,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_YELLOW}%-13s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
+            printf "  ${C_YELLOW}%-12s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
             if [[ -f "$STATE_DIR/usage/tasks/$tid.json" ]]; then
                 printf '    '
                 python3 -I "$SCRIPT_DIR/device_usage.py" read "$STATE_DIR" "$tid" || true
@@ -2918,7 +2918,7 @@ list_tasks() {
                 status_color="$C_RED"
                 status_text="exit=$exit_code"
             fi
-            printf "  %-13s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s%s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$tag" "$cmd"
+            printf "  %-12s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s%s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$tag" "$cmd"
         done <<< "$done_files"
         echo ""
     fi
