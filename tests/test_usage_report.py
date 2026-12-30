@@ -18,6 +18,21 @@ spec.loader.exec_module(usage)
 
 
 class UsageReportTest(unittest.TestCase):
+    def test_overflow_in_one_exit_code_does_not_stop_collection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'done').mkdir()
+            now = usage.ts('2026-11-04T12:00:00+00:00')
+            for name, code in (('bad', 2**64), ('valid', 23)):
+                (root / 'done' / ('task_' + name)).write_text(
+                    'SUBMIT_USER=alice\nSTART_TIME=2026-11-04T10:00:00+00:00\n'
+                    f'FINISH_TIME=2026-11-04T11:00:00+00:00\nDEVICE=0\nEXIT_CODE={code}\n')
+            db = usage.database(root / 'usage.sqlite3')
+            self.addCleanup(db.close)
+            with patch('sys.stderr'):
+                self.assertEqual(usage.collect(db, root, '', now=now), (1, 0))
+            self.assertEqual(db.execute('SELECT task_id,exit_code FROM tasks').fetchall(), [('task_valid', 23)])
+
     def test_archive_migration_preserves_uid_and_unknown_history(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

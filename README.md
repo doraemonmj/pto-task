@@ -167,7 +167,13 @@ access. `PTOAS_ROOT`, `ASCEND_HOME_PATH`, `GCC15_ROOT`, `CLANG_FORMAT`, and
 `MODELS_ROOT` are supported; `GCC15_ROOT` is optional and unset by default.
 Legacy root-owned `/etc/pypto-env.conf` is imported on first install when safe.
 
-`--max-time` defaults to 300 seconds and limits execution after the task starts.
+Pass the command as a single quoted argument on one line. Put a multiline
+workload in a script and submit the script invocation. A CPU-only job has no
+`TASK_DEVICE`, even if it was set in the submitting shell.
+
+Use nonnegative whole seconds for both timeouts. `--max-time` defaults to
+300 seconds and limits execution after the task starts. A job that catches
+the timeout signal and exits successfully is reported as terminated (143).
 `--timeout` defaults to 600 seconds and limits only the pending queue wait;
 once the task starts, the client waits for the daemon's result. Project-local
 `task-submit.conf` device policies and the existing `TASKQUEUE_DEVICE_*`

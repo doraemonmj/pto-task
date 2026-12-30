@@ -1,6 +1,6 @@
 """The real CLI against a private queue. No scheduler or device is needed."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -70,6 +70,60 @@ class TaskHistory(QueueFixture):
         self.cli("--clean", "--days", "2")
         self.assertFalse(self.archive.exists())
         self.assertIn("not_found", self.cli("--status", self.task))
+
+    def test_stats_never_charge_rejections_or_unstarted_tasks(self):
+        user = pwd.getpwuid(os.getuid()).pw_name
+        # Deliberately use different offsets for the same one-hour interval.
+        finish = datetime.fromtimestamp(self.now - 60, timezone.utc).isoformat().replace("+00:00", "Z")
+        start = datetime.fromtimestamp(self.now - 3660, timezone(timedelta(hours=8))).isoformat()
+        self.env["TZ"] = "UTC"
+        for i, (folder, details) in enumerate((
+            ("done", f"FINISH_TIME={finish}\nEXIT_CODE=126\nACCOUNTING_STATE=not_started"),
+            ("done", f"START_TIME=\nFINISH_TIME={finish}\nEXIT_CODE=137"),
+            ("running", "DEVICE=auto:8"),
+            ("done", f"START_TIME={start}\nFINISH_TIME={finish}\nEXIT_CODE=17"),
+        )):
+            self.create(self.state / folder / f"0101000a000{i}",
+                        f"SUBMIT_USER={user}\nDEVICE=0,1\nSUBMIT_TIME={start}\n{details}\n", 0)
+        for days in ("7", "0"):
+            self.assertIn("总卡时: 2.0 h", self.cli("--stats", "--days", days))
+
+    def test_live_wait_drains_log_before_reporting_exit(self):
+        task = "1231a12b3456"
+        (self.state / "running" / task).touch()
+        log = self.logs / (task + ".log")
+        log.write_bytes(b"ready\n")
+        with subprocess.Popen(
+            ["bash", REPO / "task-submit.sh", "--wait", task], env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        ) as client:
+            try:
+                self.assertTrue(select.select([client.stdout], [], [], 5)[0])
+                self.assertEqual(client.stdout.readline(), b"ready\n")
+                payload = b"Z" * (1024 * 1024) + b"\nlast line\n"
+                with log.open("ab") as output:
+                    output.write(payload)
+                (self.state / "done" / task).write_text("EXIT_CODE=23\n")
+                # Deliberately leave the pipe full past the old fixed grace.
+                time.sleep(.8)
+                out, err = client.communicate(timeout=6)
+                self.assertEqual(client.returncode, 23, err)
+                self.assertEqual(out.count(b"Z"), len(payload) - len(b"\nlast line\n"))
+                self.assertTrue(out.startswith(payload))
+                self.assertIn(b"exit=23", out[len(payload):])
+            finally:
+                if client.poll() is None:
+                    client.kill()
+
+    def test_wait_on_orphaned_log_terminates(self):
+        (self.logs / (self.task + ".log")).write_text("last output\n")
+        proc = subprocess.run(
+            ["bash", REPO / "task-submit.sh", "--wait", self.task], env=self.env,
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("last output", proc.stdout)
+        self.assertIn(self.task, proc.stderr)
 
     def test_list_reads_each_row_independently_and_preserves_commands(self):
         actual = pwd.getpwuid(os.getuid()).pw_name
@@ -187,6 +241,19 @@ class TaskHistory(QueueFixture):
 
     def test_staged_across_dates(self):
         self.check_staged_across_dates()
+
+    def test_staged_exit_codes_do_not_wrap_to_success(self):
+        stage = self.state / "staging"
+        self.create(stage / "children" / self.child, self.task, 0)
+        job = dict(id=self.task, phase="DONE", child=self.child, code=256)
+        self.create(stage / "history" / self.task, json.dumps(job), 0)
+        record = self.create(self.state / "done" / self.child, "EXIT_CODE=256\n", 0)
+        self.cli("--wait", self.task, result=1)
+        self.cli("--wait", self.child, result=1)
+        record.write_text("EXIT_CODE=17\nEXIT_CODE=0\n")
+        self.cli("--wait", self.child, result=1)
+        record.write_text("EXIT_CODE=255\n")
+        self.cli("--wait", self.child, result=255)
 
     def test_short_staged_across_new_year(self):
         self.task, self.child = "1231f00d1234", "01010001beef"

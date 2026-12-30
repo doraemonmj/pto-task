@@ -17,7 +17,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from staging_store import ID, StageStore, clock, fields, marker, reserved_bytes, size
+from staging_store import ID, StageStore, clock, exit_code, fields, marker, reserved_bytes, size
 
 
 def describe(j, status):
@@ -146,14 +146,19 @@ def follow(store, job, task, timeout, interactive):
     deadline = None
     while True:
         j = store.read_job(job)
-        stream_logs(store, task, j, offsets)
+        # Observe completion before the last read. The child can append output
+        # and publish its receipt between two polls, even during parent cleanup.
         if task != job and store.result(task).exists():
-            return int(store.read_history(task, store.done / task, "", fields)["EXIT_CODE"])
+            code = exit_code(store.read_history(task, store.done / task, "", fields)["EXIT_CODE"])
+            stream_logs(store, task, j, offsets)
+            return code
+        stream_logs(store, task, j, offsets)
         if j["phase"] == "DONE":
+            code = exit_code(j["code"])
             wait = j.get("wait_reason") if j.get("reason") == "memory_timeout" else None
             detail = f" wait={wait}" if wait else ""
             print(f"=== {job} {j.get('reason', 'completed')}{detail} (exit={j['code']}) ===")
-            return j["code"]
+            return code
         if forward and j["child"]:
             forward = forward_input(store.state / "fifo" / j["child"])
         if timeout and store.child_state(j) == "WAIT_DEVICE":

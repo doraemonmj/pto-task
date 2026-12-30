@@ -163,7 +163,7 @@ stage_tick() {
 IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
 
 parse_task_file() {
-    local file="$1"
+    local file="$1" line key value
     SUBMIT_USER=""
     SUBMIT_UID=""
     SUBMIT_TIME=""
@@ -186,7 +186,11 @@ parse_task_file() {
     DEVICE_GROUP_AFFINITY=0
     MAX_TIME=300
     INTERACTIVE=0
-    while IFS='=' read -r key value; do
+    # read with IFS='=' loses a trailing delimiter, e.g. COMMAND=echo x=.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *=* ]] || continue
+        key=${line%%=*}
+        value=${line#*=}
         case "$key" in
             SUBMIT_USER) SUBMIT_USER="$value" ;;
             SUBMIT_UID) SUBMIT_UID="$value" ;;
@@ -217,13 +221,13 @@ parse_task_file() {
 # 纯 bash 提取单个 KEY=VALUE 字段，避免 grep+cut 的 fork 开销。
 # 用法: val=$(read_field DEVICE /path/to/task_file)
 read_field() {
-    local key="$1" file="$2" k v
+    local key="$1" file="$2" line
     # 轮询期间另一个调度路径可能刚把 pending 文件移到 running。
     # 消失是正常竞态，静默返回未命中即可。
     [ -f "$file" ] || return 1
-    while IFS='=' read -r k v; do
-        if [ "$k" = "$key" ]; then
-            printf '%s' "$v"
+    while IFS= read -r line; do
+        if [[ "$line" == "$key="* ]]; then
+            printf '%s' "${line#*=}"
             return 0
         fi
     done < "$file" 2>/dev/null
@@ -526,7 +530,11 @@ reload_runtime_config() {
     fi
 
     [[ "$new_max" =~ ^[1-9][0-9]*$ ]] && MAX_CONCURRENT="$new_max"
-    [[ "$new_cap" =~ ^[0-9]+$ ]] && MAX_TIME_HARD_CAP="$new_cap"
+    if valid_runtime_seconds "$new_cap"; then
+        MAX_TIME_HARD_CAP="$new_cap"
+    elif [[ -n "$new_cap" ]]; then
+        log "invalid MAX_TIME_HARD_CAP; keeping previous runtime cap"
+    fi
     [[ "$new_grace" =~ ^[0-9]+$ ]] && KILL_GRACE="$new_grace"
     [[ "$new_priority" =~ ^[0-9]+$ ]] && PRIORITY_AGING_SECONDS="$new_priority"
     local sample_key sample_value
@@ -832,16 +840,33 @@ run_task() {
         SCHEDULER_TASK_ALLOCATION_POOLS=""
     fi
 
+    # Resolve before launch. Oversized requests may be clamped to a host
+    # cap, but must never wrap to zero and disable the watchdog.
+    local effective_max_time="$MAX_TIME"
+    [[ "$effective_max_time" =~ ^[0-9]+$ ]] || effective_max_time=300
+    effective_max_time=${effective_max_time#"${effective_max_time%%[!0]*}"}
+    effective_max_time=${effective_max_time:-0}
+    hard_cap=$((10#$hard_cap))
+    if ! valid_runtime_seconds "$effective_max_time"; then
+        if (( hard_cap == 0 )); then
+            write_reject "$task_id" "error: --max-time exceeds the supported range"
+            return 0
+        fi
+        effective_max_time=$hard_cap
+    elif (( hard_cap > 0 && (effective_max_time == 0 || effective_max_time > hard_cap) )); then
+        effective_max_time=$hard_cap
+    fi
+
     log "exec: [$SUBMIT_USER] $COMMAND"
 
     # 从 .env 快照加载用户完整环境
-    # Only the controller may advertise a successfully applied frequency.
-    unset TASK_FREQ_MHZ
+    # Only the scheduler and frequency controller may advertise an assignment.
+    unset TASK_DEVICE TASK_FREQ_MHZ
     local -a env_args=()
     local env_file="$RUNNING_DIR/${task_id}.env"
     if [ -f "$env_file" ]; then
         while IFS= read -r -d '' line; do
-            [[ "$line" != TASK_FREQ_MHZ=* ]] || continue
+            [[ "$line" != TASK_DEVICE=* && "$line" != TASK_FREQ_MHZ=* ]] || continue
             env_args+=("$line")
         done < "$env_file"
         rm -f "$env_file"
@@ -1014,20 +1039,6 @@ run_task() {
     echo "TASK_PID=$task_pid" >> "$RUNNING_DIR/$task_id"
     echo "START_TIME=$start_iso" >> "$RUNNING_DIR/$task_id"
 
-    # pending/ 是 1777，任务字段必须在 daemon 侧再次校验。
-    local effective_max_time="$MAX_TIME"
-    [[ "$effective_max_time" =~ ^[0-9]+$ ]] || effective_max_time=300
-    effective_max_time=${effective_max_time#"${effective_max_time%%[!0]*}"}
-    effective_max_time=${effective_max_time:-0}
-    if [[ "$hard_cap" =~ ^[0-9]+$ ]] && (( 10#$hard_cap > 0 )); then
-        hard_cap=$((10#$hard_cap))
-        # An oversized decimal request must not wrap around and skip the watchdog.
-        if [[ "$((10#$effective_max_time))" != "$effective_max_time" ]] ||
-           (( effective_max_time == 0 || effective_max_time > hard_cap )); then
-            effective_max_time=$hard_cap
-        fi
-    fi
-
     # A later config reload must not change the deadline shown for a live task.
     printf 'EFFECTIVE_MAX_TIME=%s\n' "$effective_max_time" >> "$RUNNING_DIR/$task_id"
     if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
@@ -1044,9 +1055,7 @@ run_task() {
             IFS= read -r -t "$effective_max_time"
             (( $? > 128 )) || exit 0
             if kill -0 "$task_pid" 2>/dev/null; then
-                if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
-                    request_task_cancel "$task_id" device_timeout
-                fi
+                request_task_cancel "$task_id" device_timeout
                 echo "[taskqueue] 任务超时 (${effective_max_time}s)，已自动终止" >> "$task_log"
                 kill -TERM -- -"$task_pid" 2>/dev/null
                 IFS= read -r -t 3
@@ -1059,6 +1068,11 @@ run_task() {
 
     wait $task_pid
     local exit_code=$?
+    # A handler can catch TERM, clean up and return zero. Do not report a
+    # cancelled or timed-out run as a successful test. Preserve nonzero exits.
+    if [[ "$exit_code" == 0 && -f "$KILL_DIR/$task_id" ]]; then
+        exit_code=143
+    fi
 
     # 取消看门狗
     if [[ -n "$watchdog_pid" ]]; then
@@ -1271,6 +1285,10 @@ load_scheduler() {
     fi
 
     source "$caps_module" || return 1
+    valid_runtime_seconds "$MAX_TIME_HARD_CAP" || {
+        echo "error: invalid MAX_TIME_HARD_CAP" >&2
+        return 1
+    }
     parse_user_runtime_caps "${MAX_TIME_HARD_CAP_BY_USER:-}" || {
         echo "error: invalid MAX_TIME_HARD_CAP_BY_USER" >&2
         return 1
@@ -1345,16 +1363,24 @@ if [[ "${1:-}" == --live-reload-v3 ]]; then
     exec {dispatch_fd}<"$RUNNING_DIR/.dispatch-lock.env" || exit 1
 fi
 
-# 单例保护：防止多个 daemon 同时运行
+# Serialize the PID check and publication, including replacement of stale
+# records. The directory inode survives restarts. Release the lock before
+# forking any long-lived process so a supervisor cannot block recovery.
 PID_FILE="$STATE_DIR/task-daemon.pid"
-if [ -f "$PID_FILE" ]; then
-    old_pid=$(cat "$PID_FILE" 2>/dev/null)
-    if [[ -n "$old_pid" && "$old_pid" != "$$" ]] && kill -0 "$old_pid" 2>/dev/null; then
-        echo "error: task-daemon already running (pid=$old_pid)" >&2
+{
+    flock -x -w 1 6 || { echo "error: cannot acquire daemon startup lock" >&2; exit 1; }
+    if [[ -f "$PID_FILE" ]]; then
+        old_pid=$(cat "$PID_FILE") || exit 1
+        if [[ "$old_pid" =~ ^[1-9][0-9]*$ && "$old_pid" != "$$" ]] && kill -0 "$old_pid" 2>/dev/null; then
+            echo "error: task-daemon already running (pid=$old_pid)" >&2
+            exit 1
+        fi
+    fi
+    if ! echo $$ > "$PID_FILE.tmp.$$" || ! mv -T -- "$PID_FILE.tmp.$$" "$PID_FILE"; then
+        rm -f -- "$PID_FILE.tmp.$$"
         exit 1
     fi
-fi
-echo $$ > "$PID_FILE"
+} 6<"$RUNNING_DIR" || exit 1
 
 mkdir -p "$FIFO_DIR"
 chmod 1777 "$FIFO_DIR" 2>/dev/null
@@ -1391,7 +1417,6 @@ cleanup() {
     for pid in "${JOB_PIDS[@]}"; do
         kill -TERM -- -"$pid" 2>/dev/null
     done
-    rm -f "$PID_FILE"
 }
 trap cleanup SIGTERM SIGINT
 trap 'reload_runtime_config' SIGHUP
@@ -1747,6 +1772,7 @@ while $RUNNING; do
     DISPATCH_PAUSED=0
     SCHEDULER_WAIT_ROWS=""
     MONITOR_FAILED=0
+    "$RUNNING" || break
     if [ -f "$MAINT_FILE" ]; then
         stage_tick paused || log "staging: maintenance tick failed"
         publish_monitor
@@ -1787,3 +1813,4 @@ for task_file in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
 done
 
 log "task-daemon stopped"
+rm -f -- "$PID_FILE"

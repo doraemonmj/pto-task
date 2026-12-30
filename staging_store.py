@@ -55,7 +55,23 @@ def read(path, owner=None, maximum=1048576):
 
 
 def parse(data):
-    return dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+    values = {}
+    for line in data.decode().splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            if key == "EXIT_CODE" and key in values:
+                raise ValueError("duplicate EXIT_CODE")
+            values[key] = value
+    return values
+
+
+def exit_code(value):
+    """Accept a JSON integer or a decimal receipt, never a wrapped process status."""
+    if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,2}", value):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 255:
+        raise ValueError("invalid exit code")
+    return value
 
 
 def fields(path, owner=None):

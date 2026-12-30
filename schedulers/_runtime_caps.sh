@@ -1,3 +1,13 @@
+# Bash read -t uses unsigned 32-bit seconds on supported hosts. In particular
+# 2^32 can return immediately without arming the timeout.
+valid_runtime_seconds() {
+    local seconds=$1
+    [[ "$seconds" =~ ^[0-9]+$ ]] || return 1
+    seconds=${seconds#"${seconds%%[!0]*}"}
+    seconds=${seconds:-0}
+    (( ${#seconds} <= 10 && seconds <= 4294967295 ))
+}
+
 # Shared by the daemon and task-submit --list. Publish only a fully parsed
 # list so a malformed hot reload cannot partially replace the active policy.
 parse_user_runtime_caps() {
@@ -14,8 +24,7 @@ parse_user_runtime_caps() {
         seconds=${seconds#"${seconds%%[!0]*}"}
         seconds=${seconds:-0}
         [[ ! ${seen[$user]+set} ]] || return 1
-        # Reject numbers that bash cannot represent instead of wrapping to zero.
-        [[ "$((10#$seconds))" == "$seconds" ]] || return 1
+        valid_runtime_seconds "$seconds" || return 1
         seen[$user]=1
         parsed+=("$user=$seconds")
     done

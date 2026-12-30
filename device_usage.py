@@ -35,7 +35,7 @@ def number(value, default, minimum, maximum):
     try:
         value = float(value)
         return value if math.isfinite(value) and minimum <= value <= maximum else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -579,7 +579,7 @@ def records(state, now):
                         continue
                     try:
                         yield read_snapshot(state, entry.name[:-5], now)
-                    except (OSError, ValueError, KeyError, TypeError):
+                    except (OSError, ValueError, KeyError, TypeError, OverflowError):
                         quality['skipped_records'] += 1
         except FileNotFoundError:
             return
@@ -845,7 +845,7 @@ def main():
         data = read_snapshot(args.state, args.task_id)
         print(json.dumps(data) if args.json else describe(data))
         return 0
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
         if args.mode == 'read':
             print(json.dumps({'status': 'unknown', 'reason': 'telemetry_unavailable'})
                   if args.json else '采样未知（未启用、无记录或记录不可用）')

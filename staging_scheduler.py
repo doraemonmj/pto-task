@@ -8,7 +8,7 @@ import sys
 
 import staging_worker as worker
 from staging_preload import admission_ranks
-from staging_store import ID, atomic, clock, fields, marker, reserved_bytes, stamp
+from staging_store import ID, atomic, clock, exit_code, fields, marker, reserved_bytes, stamp
 from submit_limits import load_policy
 
 
@@ -116,9 +116,7 @@ def read_receipt(store, j, result):
     """Recover a missing or malformed device result after its supervisor has exited."""
     try:
         info = fields(result)
-        code = int(info["EXIT_CODE"])
-        if not 0 <= code <= 255:
-            raise ValueError("invalid exit code")
+        code = exit_code(info["EXIT_CODE"])
         if "STAGE_CLAIM" in info:
             j["claimed"] = float(info["STAGE_CLAIM"])
         if "STAGE_MAX_TIME" in info:

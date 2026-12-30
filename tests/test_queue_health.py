@@ -15,6 +15,60 @@ class QueueHealth(QueueFixture):
         return subprocess.check_output(["bash", REPO / "task-submit.sh", *args],
                                        cwd=self.root, env=self.env, text=True, timeout=6)
 
+    def test_only_one_daemon_can_replace_a_stale_pid(self):
+        pid = self.state / "task-daemon.pid"
+        pid.write_text("99999999\n")
+        # Hold the first reader after it has seen the stale PID. A second
+        # daemon must not publish a PID while the first is still starting.
+        wrapper = self.root / "bin/cat"
+        wrapper.write_text('''#!/bin/bash
+/usr/bin/cat "$@" || exit 1
+if [[ "$1" == "$CI_TEST_ROOT/state/task-daemon.pid" && ! -e "$CI_TEST_ROOT/reader" ]]; then
+    touch "$CI_TEST_ROOT/reader"
+    while [[ ! -e "$CI_TEST_ROOT/release" ]]; do sleep .02; done
+fi
+''')
+        wrapper.chmod(0o755)
+        command = ["bash", REPO / "task-daemon.sh"]
+        first = self.spawn(command)
+        try:
+            self.wait_for((self.root / "reader").exists)
+            second = self.spawn(command)
+            self.assertNotEqual(second.wait(timeout=4), 0)
+        finally:
+            (self.root / "release").touch()
+        self.wait_for(lambda: pid.read_text().strip() == str(first.pid))
+        self.assertIsNone(first.poll())
+
+    def test_timeout_cannot_return_success_when_workload_handles_term(self):
+        self.start_daemon()
+        task = self.cli("--max-time", "1", "trap 'exit 0' TERM; sleep 10").strip()
+        result = self.done(task)
+        self.assertEqual(result["EXIT_CODE"], "143")
+        self.assertEqual(result["CANCEL_REASON"], "device_timeout")
+        self.assertIn("任务超时", self.cli("--log", task))
+
+    def test_cpu_job_does_not_inherit_a_device_assignment(self):
+        self.env["TASK_DEVICE"] = "stale"
+        self.start_daemon()
+        output = self.cli("--no-device", "--env", "TASK_DEVICE=old", "--run",
+                          'echo "device=${TASK_DEVICE-unset}"')
+        self.assertIn("device=unset", output)
+
+    def test_command_ending_in_equals_is_executed_verbatim(self):
+        self.start_daemon()
+        task = self.cli("--no-device", "echo value=").strip()
+        self.assertEqual(self.done(task)["COMMAND"], "echo value=")
+        self.assertEqual(self.cli("--log", task), "value=\n")
+
+    def test_unrepresentable_runtime_cannot_disable_watchdog(self):
+        self.start_daemon()
+        for seconds in ("18446744073709551616", "4294967296"):
+            with self.subTest(seconds=seconds):
+                task = self.cli("--max-time", seconds, "touch unexpected").strip()
+                self.assertEqual(self.done(task)["EXIT_CODE"], "126")
+                self.assertFalse((self.root / "unexpected").exists())
+
     def test_old_generation_cannot_publish_after_reload(self):
         path = self.state / "monitor.json"
         path.write_text("new")
