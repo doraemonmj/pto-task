@@ -255,6 +255,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   task-submit --wait <task-id>                 等待任务完成并实时输出日志
   task-submit --timeout N --wait <task-id>     自定义排队超时(秒，默认 600)
   task-submit --status <task-id>               查看任务状态
+  task-submit --why <task-id>                  查看最近一次调度的排队原因
   task-submit --device-usage <task-id> [--json] 查看设备采样和疑似空闲记录
   task-submit --usage-ranking                  查看用户占卡有效时间排名（近 2 天，低者在前；不含 30 秒以内的任务）
   task-submit --log <task-id>                  查看任务日志（已完成或运行中）
@@ -429,7 +430,7 @@ while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
             fi
             PTOAS_VERSION="$2"; shift 2 ;;
         # 子命令：不在此处消费，留给下面的主 case 分派
-        --version|--skill|--device-usage|--usage-ranking|--wait|--status|--log|--cancel|--kill|--list|--clean|--maintenance|--devices|--find|--stats|--usage|--priority|--emergency|--help|-h)
+        --version|--skill|--device-usage|--usage-ranking|--wait|--why|--status|--log|--cancel|--kill|--list|--clean|--maintenance|--devices|--find|--stats|--usage|--priority|--emergency|--help|-h)
             break ;;
         # 未知选项必须硬失败。此处曾是 `*) break`，会把未识别的 flag 连同其后的
         # --run/--timeout 一起当作任务命令提交，且 RUN_MODE 未置位时静默 exit 0
@@ -2995,6 +2996,12 @@ case "${1:-}" in
     --kill)
         [[ -z "${2:-}" ]] && usage
         kill_task "$2"
+        ;;
+    --why)
+        [[ $# == 2 ]] || { echo "用法: task-submit --why <完整任务 ID>" >&2; exit 1; }
+        validate_task_id "$2"
+        python=$(client_python queue_wait.py) || exit 1
+        exec "$python" -I -B "$SCRIPT_DIR/queue_wait.py" "$STATE_DIR" "$2"
         ;;
     --list)
         list_tasks

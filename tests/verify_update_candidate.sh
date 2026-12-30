@@ -26,6 +26,7 @@ command -p python3 -B -m unittest discover -s tests -p 'test_staging*.py'
 python3 -B -m unittest discover -s tests -p 'test_task_history.py'
 python3 -B -m unittest discover -s tests -p 'test_task_ids.py'
 python3 -B -m unittest discover -s tests -p 'test_daemon_log.py'
+python3 -B -m unittest discover -s tests -p 'test_queue_wait.py'
 bash tests/test_usage_install.sh
 bash tests/test_ptoas_option.sh
 bash tests/test_device_policy.sh

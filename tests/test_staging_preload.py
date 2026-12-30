@@ -103,6 +103,7 @@ class PreloadQueue(StagingFixture):
         second = self.eight("second")
         self.wait_reason(second, "preload_turn")
         self.assertIn("wait=preload_turn", self.call("--list"))
+        self.wait_for(lambda: "等待进入预加载窗口" in self.call("--why", second))
         self.assertFalse((self.root / "prepared-second").exists())
         pause.unlink()
         self.wait_for(lambda: (self.root / "running-first").exists())

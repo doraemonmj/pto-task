@@ -430,6 +430,8 @@ BUSY_DEVICES=1
 STARTED=""
 scheduler_schedule_tick
 assert_eq "" "$STARTED" "active grant blocks ordinary backfill"
+[[ "$SCHEDULER_WAIT_ROWS" == *"$T1 device_in_use - -"* ]] || fail "missing head reason"
+[[ "$SCHEDULER_WAIT_ROWS" == *"$T2 priority $T1 -"* ]] || fail "missing blocking priority task"
 grant bob "$PAST"
 scheduler_schedule_tick
 assert_eq "$T2" "$STARTED" "expired grant restores ordinary backfill"

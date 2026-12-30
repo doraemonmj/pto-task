@@ -135,6 +135,13 @@ their own ID. Copy the full ID from submission, `--list` or `--find` into
 Use the submission timestamp for the year and `--list` for queue order.
 IDs can be reused after records expire.
 
+Run `task-submit --why <full-id>` to inspect the latest dispatch decision.
+The daemon records up to 128 waiting tasks per snapshot, including the
+blocking priority or reservation ID and the free capacity seen by the
+allocator. For staging jobs, either the parent or child ID works. The command
+reports missing, stale or unevaluated decisions and gives no estimated start
+time. The public `--monitor --json` response is unchanged.
+
 `pypto-setup` reports the configured locations of shared pypto development
 components and whether each path exists. To load those paths into the current
 shell, use:

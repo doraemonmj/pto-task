@@ -19,7 +19,7 @@ import uuid
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from task_ids import RECORD
+from task_ids import ID, RECORD
 
 SCHEMA = 1
 MAX_BYTES = 256 * 1024
@@ -68,6 +68,9 @@ def bounded_read(path, limit=MAX_BYTES):
 
 def atomic_json(path, value):
     data = json.dumps(value, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode() + b'\n'
+    if len(data) > MAX_BYTES and '_waits' in value:
+        # Optional diagnostics must never displace the public snapshot.
+        return atomic_json(path, {k: v for k, v in value.items() if k != '_waits'})
     if len(data) > MAX_BYTES:
         raise ValueError('snapshot exceeds size limit')
     fd, name = tempfile.mkstemp(prefix='.monitor-', dir=path.parent)
@@ -289,12 +292,30 @@ def collect(context, device_root=Path('/dev')):
         reasons.add('scheduler_tick_failed')
     elif context.get('dispatch_paused') and not maintenance:
         scheduler.update(dispatching=False, reason='scheduler_upgrade')
-    return dict(schema_version=SCHEMA, producer={'name': 'pto-task', 'version': context['version']},
+    result = dict(schema_version=SCHEMA, producer={'name': 'pto-task', 'version': context['version']},
                 boot_id=context['boot_id'], snapshot_seq=context['seq'], observed_at=utc(now),
                 observed_monotonic_ns=observed_ns, age_ms=0, status='partial' if reasons else 'ok',
                 reason=','.join(sorted(reasons)) or None, scheduler=scheduler, devices=devices,
                 summary=summary(devices, complete), inventory_complete=complete,
                 external_detection='unsupported', daemon=context['daemon'], kernel_boot_id=context['kernel_boot_id'])
+
+    # Use the same atomic publication and process identity for local wait
+    # diagnostics. Never include commands or the submitter's environment.
+    if scheduler['dispatching'] and context.get('wait_rows'):
+        waits = {}
+        for line in context['wait_rows'].splitlines()[:128]:
+            parts = line.split()
+            if len(parts) != 4:
+                continue
+            task, reason, blocker, capacity = parts
+            if task not in records['pending'] or not ID.fullmatch(task):
+                continue
+            if blocker != '-' and (blocker not in records['pending'] or not ID.fullmatch(blocker)):
+                continue
+            ctime = signatures[state / 'pending' / task][2]
+            waits[task] = [reason, blocker, capacity, ctime]
+        result['_waits'] = waits
+    return result
 
 
 def publish(context, output, device_root=Path('/dev')):
@@ -411,10 +432,11 @@ def invalidate(value, reason, stopped=False):
     value['summary']['occupying_users'] = None
 
 
-def query(path):
+def query(path, *, include_waits=False):
     try:
         value = json.loads(bounded_read(path))
         validate(value)
+        waits = value.pop('_waits', None)
         age = (time.monotonic_ns() - value['observed_monotonic_ns']) // 1_000_000
         value['age_ms'] = max(0, age)
         if value['kernel_boot_id'] != kernel_boot_id() or age < 0:
@@ -434,6 +456,8 @@ def query(path):
         if age > MAX_AGE_MS:
             invalidate(value, 'snapshot_expired')
             return value, 1
+        if include_waits and value['scheduler']['dispatching'] and isinstance(waits, dict):
+            value['_waits'] = waits
         return value, 1 if value['status'] == 'unavailable' else 0
     except PermissionError:
         return empty_snapshot('permission_denied'), 1
@@ -468,6 +492,7 @@ def main():
         keys = ('state_dir', 'version', 'seq', 'mode', 'max_concurrent', 'pool', 'groups',
                 'reservation_task', 'reservation_devices', 'maintenance', 'scheduler_failed', 'dispatch_paused')
         context.update(zip(keys, sys.argv[3:]))
+        context["wait_rows"] = os.getenv("TASKQUEUE_WAIT_ROWS", "")
         for key in ('seq', 'max_concurrent'):
             context[key] = int(context[key])
         for key in ('maintenance', 'scheduler_failed', 'dispatch_paused'):

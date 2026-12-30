@@ -443,6 +443,7 @@ resolve_device_request() {
 
     local assigned
     assigned=$(find_free_devices "$request_count" "$device_pool") || {
+        if [[ ${SCHEDULER_REPORT_FREE:-0} == 1 ]]; then printf '%s' "$assigned"; fi
         log "defer $task_id: no free device for auto:$request_count${device_pool:+ in pool [$device_pool]}"
         return 1
     }
@@ -1404,7 +1405,7 @@ publish_monitor() {
     # fallback. The monitor independently enumerates physical node IDs and can
     # flag a mismatch; it must not silently repair scheduler policy here.
     monitor_pool=$(scheduler_effective_pool "")
-    timeout --kill-after=1s 1s python3 -I "$SCRIPT_DIR/monitor.py" publish "$MONITOR_IDENTITY" \
+    TASKQUEUE_WAIT_ROWS="${SCHEDULER_WAIT_ROWS:-}" timeout --kill-after=1s 1s python3 -I "$SCRIPT_DIR/monitor.py" publish "$MONITOR_IDENTITY" \
         "$STATE_DIR" "$MONITOR_VERSION" "$MONITOR_SEQ" "$SCHEDULER_MODE" "$MAX_CONCURRENT" \
         "$monitor_pool" "$DEVICE_GROUPS" \
         "$reserved_task" "$reserved_devices" "$maintenance" "$MONITOR_FAILED" "$DISPATCH_PAUSED" \
@@ -1672,6 +1673,8 @@ while $RUNNING; do
 
     # 维护模式：跳过调度，但继续处理 kill 和 reap
     DISPATCH_PAUSED=0
+    SCHEDULER_WAIT_ROWS=""
+    MONITOR_FAILED=0
     if [ -f "$MAINT_FILE" ]; then
         stage_tick paused || log "staging: maintenance tick failed"
         publish_monitor
@@ -1679,7 +1682,6 @@ while $RUNNING; do
         continue
     fi
 
-    MONITOR_FAILED=0
     if [[ "$live_reload" == false ]] || flock -sn "$dispatch_fd"; then
         stage_tick || log "staging: tick failed"
         scheduler_schedule_tick || MONITOR_FAILED=1
