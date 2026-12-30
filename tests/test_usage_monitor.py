@@ -47,7 +47,7 @@ class UsageMonitorTest(UsageFixture):
     def test_bad_archive_row_does_not_hide_later_tasks_or_suppress_retry(self):
         old = usage_report.database(self.state / 'usage-report/usage.sqlite3')
         self.addCleanup(old.close)
-        old.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?)', [
+        old.executemany('INSERT INTO tasks (task_id,username,started,finished,devices,exit_code) VALUES (?,?,?,?,?,?)', [
             ('task_bad', 'alice', self.now - 60, self.now, 'auto:2', 0),
             ('task_good', 'bob', self.now - 60, self.now, '0,1', 0),
         ])
@@ -66,7 +66,7 @@ class UsageMonitorTest(UsageFixture):
     def test_corrupt_archive_timestamp_is_not_an_immediate_failure(self):
         old = usage_report.database(self.state / 'usage-report/usage.sqlite3')
         self.addCleanup(old.close)
-        old.execute("INSERT INTO tasks VALUES ('task_bad','alice','broken','broken','autp',1)")
+        old.execute("INSERT INTO tasks (task_id,username,started,finished,devices,exit_code) VALUES ('task_bad','alice','broken','broken','autp',1)")
         old.commit()
         _, errors = usage.collect(self.db, self.state, self.live(count=0), self.now)
         self.assertEqual(errors, {'archive_unreadable'})
@@ -122,6 +122,91 @@ class UsageMonitorTest(UsageFixture):
             self.assertEqual(report['windows'][1]['card_seconds'], 8 * 3600)
         usage.archive_record(self.db, path)
         self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0], 1)
+
+    def test_short_and_sampled_task_share_one_usage_row(self):
+        start = "2026-11-06T00:55:00Z"
+        live = self.live("1106a7f3c921", start, count=1)
+        usage.collect(self.db, self.state, live, self.now - 5)
+        for suffix, begin, end in ((1, "00:55:00", "00:59:56"), (2, "00:59:57", "00:59:59")):
+            path = self.state / "done" / f"1106a7f3c92{suffix}"
+            path.write_text(f"SUBMIT_USER=alice\nSUBMIT_UID=1000\nSTART_TIME=2026-11-06T{begin}Z\n"
+                            f"FINISH_TIME=2026-11-06T{end}Z\nDEVICE=0\nEXIT_CODE=0\n")
+        for offset in (0, 30):
+            active, errors = usage.collect(self.db, self.state, self.live(count=0), self.now + offset)
+            self.assertFalse(errors)
+            today = usage.report(self.db, self.now + offset, ZoneInfo("UTC"), active, errors)["windows"][0]
+            self.assertEqual(today["card_seconds"], 298)
+            self.assertEqual([(row["user"], row["uid"], row["task_count"], row["card_seconds"])
+                              for row in today["users"]], [("alice", 1000, 2, 298)])
+
+    def test_finished_only_task_has_uid_without_a_live_sample(self):
+        path = self.done()
+        with path.open('a') as record:
+            record.write('SUBMIT_UID=1109\n')
+        active, errors = usage.collect(self.db, self.state, self.live(count=0), self.now)
+        self.assertFalse(errors)
+        first = usage.report(self.db, self.now, ZoneInfo('UTC'), active, errors)
+        row = first['windows'][1]['users'][0]
+        self.assertEqual((row['user'], row['uid'], row['task_count'], row['card_seconds']),
+                         ('alice', 1109, 1, 8*3600))
+        usage.archive_record(self.db, path)
+        path.unlink()
+        self.db.close()
+        self.db = usage.database(self.state / 'usage-monitor/usage.sqlite3', self.now+30)
+        self.addCleanup(self.db.close)
+        active, errors = usage.collect(self.db, self.state, self.live(count=0), self.now+30)
+        second = usage.report(self.db, self.now+30, ZoneInfo('UTC'), active, errors)
+        self.assertEqual(second['windows'][1]['users'], first['windows'][1]['users'])
+
+    def test_uid_backfill_moves_rollup_without_double_counting(self):
+        path = self.done()
+        usage.archive_record(self.db, path)
+        first = usage.report(self.db, self.now, ZoneInfo('UTC'), {}, set())
+        self.assertIsNone(first['windows'][1]['users'][0]['uid'])
+        with path.open('a') as record:
+            record.write('SUBMIT_UID=1000\n')
+        usage.archive_record(self.db, path)
+        usage.archive_record(self.db, path)
+        second = usage.report(self.db, self.now, ZoneInfo('UTC'), {}, set())
+        self.assertEqual(second['windows'][1]['card_seconds'], first['windows'][1]['card_seconds'])
+        self.assertEqual(len(second['windows'][1]['users']), 1)
+        self.assertEqual(second['windows'][1]['users'][0]['uid'], 1000)
+        self.assertEqual(second['windows'][1]['users'][0]['task_count'], 1)
+        # A same-name, different task with no identity remains unknown.
+        usage.put(self.db, ('task_legacy', self.now-10, 'alice', None, self.now, 1), True)
+        rows = usage.report(self.db, self.now, ZoneInfo('UTC'), {}, set())['windows'][1]['users']
+        self.assertEqual({r['uid'] for r in rows}, {1000, None})
+
+    def test_invalid_or_conflicting_uid_does_not_reassign_accounting(self):
+        for text in ('-1', 'abc', '4294967295', '1000\nSUBMIT_UID=1001'):
+            path = self.done()
+            with path.open('a') as record:
+                record.write('SUBMIT_UID=' + text + '\n')
+            with self.assertRaises(ValueError):
+                usage.archive_record(self.db, path)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0], 0)
+        path = self.done()
+        usage.collect(self.db, self.state, self.live(), self.now)
+        with path.open('a') as record:
+            record.write('SUBMIT_UID=1109\n')
+        _, errors = usage.collect(self.db, self.state, self.live(), self.now+30)
+        self.assertIn('task_record_incomplete', errors)
+        self.assertEqual(self.db.execute('SELECT uid FROM tasks').fetchone()[0], 1000)
+
+    def test_archive_uid_backfills_identity_but_not_final_timing(self):
+        path = self.done(end='2026-11-06T00:15:00Z')
+        usage.archive_record(self.db, path)
+        usage.report(self.db, self.now, ZoneInfo('UTC'), {}, set())
+        directory = self.state / 'usage-report'
+        directory.mkdir()
+        with sqlite3.connect(directory / 'usage.sqlite3') as old:
+            old.execute('CREATE TABLE tasks(task_id TEXT, username TEXT, started REAL, finished REAL, devices TEXT, uid INTEGER)')
+            old.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?)',
+                        ('task_a', 'alice', usage.timestamp('2026-11-05T23:00:00Z'), self.now, '0,1,2,3', 1000))
+        usage.import_archive(self.db, directory / 'usage.sqlite3')
+        report = usage.report(self.db, self.now, ZoneInfo('UTC'), {}, set())
+        self.assertEqual(report['windows'][0]['card_seconds'], 3600)
+        self.assertEqual(report['windows'][1]['users'][0]['uid'], 1000)
 
     def test_running_final_archive_and_cleanup_are_idempotent(self):
         active, errors = usage.collect(self.db, self.state, self.live(), self.now)

@@ -1645,6 +1645,7 @@ submit_task() {
     trap 'rm -f -- "${unpublished[@]}"' EXIT
     cat > "$task_file_tmp" <<EOF
 SUBMIT_USER=$(whoami)
+SUBMIT_UID=$EUID
 SUBMIT_TIME=$(date -Iseconds)
 WORK_DIR=$(pwd)
 COMMAND=$cmd

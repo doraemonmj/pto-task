@@ -247,7 +247,7 @@ exit "$CHMOD_RESULT"
 
     def test_incomplete_upgrade_preserves_original_io_error(self):
         self.install_client()
-        for module in ("submit_limits.py", "staging.py", "staging_store.py", "task_ids.py"):
+        for module in ("submit_limits.py", "staging.py", "staging_store.py", "task_ids.py", "task_identity.py"):
             shutil.copy(REPO / module, self.cli.parent)
         self.policy.write_text("[default]\nenabled = true\n")
         user_dir = self.lock.parent / f"submit-{os.getuid()}"

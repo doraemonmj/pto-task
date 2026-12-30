@@ -23,6 +23,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import monitor
 from task_ids import RECORD
+from task_identity import parse_uid
 from usage_report import config_value
 
 MAX_AGE_MS = 120000
@@ -30,7 +31,7 @@ MAX_USERS = 512
 MAX_SECONDS = 10**12
 RECONCILE_SECONDS = 300
 RETENTION_DAYS = 35
-FIELDS = {'SUBMIT_USER', 'SUBMIT_TIME', 'START_TIME', 'FINISH_TIME', 'DEVICE', 'DEVICE_REQUEST_RAW',
+FIELDS = {'SUBMIT_USER', 'SUBMIT_UID', 'SUBMIT_TIME', 'START_TIME', 'FINISH_TIME', 'DEVICE', 'DEVICE_REQUEST_RAW',
           'EXIT_CODE', 'ACCOUNTING_STATE'}
 
 
@@ -113,6 +114,17 @@ def put(db, task, final, source_rank=2):
     task_id, start, user, uid, end, cards = task
     if not user or len(user.encode()) > 256 or not 0 <= start <= end or not 0 <= cards <= 256:
         raise ValueError('invalid task accounting')
+    if uid is not None and (type(uid) is not int or not 0 <= uid < 2**32 - 1):
+        raise ValueError('invalid submitter UID')
+    previous = db.execute('SELECT username,uid FROM tasks WHERE task_id=? AND started=?',
+                          (task_id, start)).fetchone()
+    if previous and previous[0] == user and uid is not None:
+        if previous[1] is not None and previous[1] != uid:
+            raise ValueError('conflicting submitter UID for the same task')
+        # Identity can be recovered from the same task in an archive without
+        # allowing that older source to overwrite authoritative final timings.
+        if previous[1] is None:
+            db.execute('UPDATE tasks SET uid=? WHERE task_id=? AND started=?', (uid, task_id, start))
     # Final metadata beats running observations and the older hourly archive.
     # Unchanged values must not dirty the daily cache or rewrite the ledger.
     db.execute("""INSERT INTO tasks
@@ -171,6 +183,8 @@ def read_done(path):
     for line in monitor.bounded_read(path, 1024 * 1024).decode('utf-8', 'replace').splitlines():
         key, sep, value = line.partition('=')
         if sep and key in FIELDS:
+            if key in values:
+                raise ValueError('duplicate accounting field')
             values[key] = value
     after = path.lstat()
     fields = ('st_dev', 'st_ino', 'st_mtime_ns', 'st_ctime_ns', 'st_size', 'st_mode', 'st_uid')
@@ -211,7 +225,7 @@ def read_done(path):
                                  else 'invalid device assignment')
     if unresolved:
         raise ValueError('unresolved device assignment')
-    return (path.name, timestamp(values['START_TIME']), values['SUBMIT_USER'], None,
+    return (path.name, timestamp(values['START_TIME']), values['SUBMIT_USER'], parse_uid(values.get('SUBMIT_UID')),
             timestamp(values['FINISH_TIME']), len(ids))
 
 
@@ -232,7 +246,7 @@ def archive_record(db, path):
         print(f'{path.name}: partial accounting ({task.reason})', file=sys.stderr)
 
 
-def import_archive_task(db, task_id, user, start, end, devices, code):
+def import_archive_task(db, task_id, user, start, end, devices, code, uid=None):
     if devices in ('', 'none'):
         return
     if (not isinstance(task_id, str) or not task_id or not isinstance(user, str) or not user
@@ -247,7 +261,7 @@ def import_archive_task(db, task_id, user, start, end, devices, code):
             record_done(db, AccountingGap(int(end), 'invalid device assignment'))
             return
         raise ValueError('invalid archived devices')
-    put(db, (task_id, int(start), user, None, int(end), len(ids)), True, source_rank=1)
+    put(db, (task_id, int(start), user, uid, int(end), len(ids)), True, source_rank=1)
 
 
 def import_archive(db, path):
@@ -270,10 +284,11 @@ def import_archive(db, path):
         # Never initialize, migrate, chmod or query sessions in the old archive.
         with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as old:
             columns = {row[1] for row in old.execute('PRAGMA table_info(tasks)')}
+            uid_column = 'uid' if 'uid' in columns else 'NULL'
             status = 'exit_code' if 'exit_code' in columns else 'NULL'
             incomplete = False
             for row in old.execute(
-                    f'SELECT task_id,username,started,finished,devices,{status} FROM tasks'):
+                    f'SELECT task_id,username,started,finished,devices,{status},{uid_column} FROM tasks'):
                 try:
                     import_archive_task(db, *row)
                 except ValueError:
@@ -366,7 +381,11 @@ def collect(db, state, live, now):
             except (KeyError, TypeError, ValueError, AttributeError):
                 errors.add('live_usage_incomplete')
         for (task_id, start), (user, uid, devices) in tasks.items():
-            put(db, (task_id, start, user, uid, max(start, now - live["age_ms"] // 1000), len(devices)), False)
+            try:
+                put(db, (task_id, start, user, uid, max(start, now - live["age_ms"] // 1000), len(devices)), False)
+            except ValueError:
+                errors.add('live_usage_incomplete')
+                continue
             final = db.execute('SELECT final FROM tasks WHERE task_id=? AND started=?', (task_id, start)).fetchone()[0]
             if not final:
                 active[(user, uid)] += len(devices)
