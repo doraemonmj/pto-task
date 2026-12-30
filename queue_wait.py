@@ -17,6 +17,7 @@ PAUSES = {
     "scheduler_upgrade": "调度器升级中，暂停派发",
     "scheduler_tick_failed": "本轮调度失败",
     "daemon_stopped": "调度器已停止",
+    "scheduler_stalled": "调度循环超过 15 秒未推进",
     "snapshot_expired": "调度快照已过期",
     "snapshot_missing": "尚无调度快照",
     "permission_denied": "无权读取调度快照",
@@ -38,6 +39,13 @@ def snapshot(state):
     pause = ""
     if (state / "maintenance").exists():
         pause = PAUSES["maintenance"]
+        try:
+            if monitor.bounded_read(state / "maintenance", 4096).startswith(b"system-doctor-resource:"):
+                pause = "资源守护已暂停派发"
+        except (OSError, ValueError):
+            pass
+        if data.get("reason") in ("scheduler_stalled", "daemon_stopped"):
+            pause += "，" + PAUSES[data["reason"]]
     elif not scheduler.get("dispatching") or data["status"] == "unavailable":
         pause = PAUSES.get(scheduler.get("reason") or data["reason"], "调度快照不可用")
     return data, pause
