@@ -69,7 +69,7 @@ device_request_count() {
 # so the fixture can script any ownership/age combination without root or sleep.
 cat > "$FAKE_BIN/stat" <<'EOF'
 #!/usr/bin/env bash
-if [[ "$1" == -c && "$2" == '%u:%a' && "$4" == "$PRIORITY_TEST_BOOST" ]]; then
+if [[ "$1" == -c && "$2" == '%u:%a' && ( "$4" == "$PRIORITY_TEST_BOOST" || "$4" == "$EMERGENCY_TEST_FILE" ) ]]; then
     printf '%s\n' "${PRIORITY_TEST_MODE:-0:644}"
     exit 0
 fi
@@ -132,6 +132,7 @@ grant() {
 OLD=task_20260101_000001_101
 NEW=task_20260101_000002_102
 export PRIORITY_TEST_BOOST="${PRIORITY_FILE%.conf}-boost.conf"
+export EMERGENCY_TEST_FILE="${PRIORITY_FILE%.conf}-emergency.conf"
 
 # Baseline: below the aging threshold and without a grant, glob order stands.
 reset_case
@@ -701,6 +702,51 @@ SH
     assert_eq 0 "$SCHEDULER_BOOST_COUNT" "no expired boosts"
     assert_eq 2 "$SCHEDULER_PRIORITY_COUNT" "aging and grants survive expiry"
     assert_eq "$T1 $T2" "$(ordered_basenames)" "expired boost follows original entry time"
+)
+
+# Emergency grants outrank manual boosts, aging and ordinary grants. Classify
+# by publication owner even if the request's SUBMIT_USER says otherwise.
+(
+    reset_case
+    AVAILABLE_DEVICES=0,1,2,3,4,5,6,7
+    MAX_CONCURRENT=8
+    BUSY_DEVICES=""
+    STARTED=""
+    T4=task_20260101_000004_204
+    T5=task_20260101_000005_205
+    grant bob "$FUTURE"
+    add_job "$T1" auto alice 2300
+    add_job "$T2" auto bob 300
+    add_job "$T3" auto george 100
+    add_job "$T4" auto:8 carol 10
+    add_job "$T5" auto:2 carol 20
+    echo "SUBMIT_USER=carol" >> "$PENDING_DIR/$T1"
+    printf '%s %s000000000 %s000000000\n' "$T3" "$((NOW-100))" "$FUTURE" > "$PRIORITY_TEST_BOOST"
+    printf 'carol %s %s\n' "$NOW" "$((NOW+43200))" > "$EMERGENCY_TEST_FILE"
+    priority_load_emergency "$((NOW+43199))"
+    assert_eq "$((NOW+43200))" "${EMERGENCY_UNTIL[carol]:-}" "last second of a 12-hour grant"
+    priority_load_emergency "$((NOW+43200))"
+    assert_eq "" "${EMERGENCY_UNTIL[carol]:-}" "grant expires exactly at 12 hours"
+    assert_eq "$T5 $T4 $T3 $T1 $T2" "$(ordered_basenames)" "highest tier, FIFO by publication"
+    assert_eq "$T1 $T2 $T3 $T4 $T5" "$(PRIORITY_AGING_SECONDS=0 ordered_basenames)" "all priority disabled"
+    assert_eq "$T1 $T2 $T3 $T4 $T5" "$(PRIORITY_TEST_MODE=0:666 ordered_basenames)" "unsafe ledgers ignored"
+    for policy in backfill pool_aware_reservation; do
+        source "$REPO_DIR/schedulers/$policy.sh"
+        scheduler_schedule_tick
+        assert_eq "$T5" "$STARTED" "$policy keeps the next emergency head ahead of smaller jobs"
+        printf 'DEVICE=auto:2\n' > "$PENDING_DIR/$T5"
+        STARTED="" BUSY_DEVICES="" CURRENT_JOBS=0
+    done
+    # A waiting prepare parent has the same head position in the preload pass.
+    mv "$PENDING_DIR/$T5" "$PENDING_DIR/stage_$T5"
+    sed -i "s|pending/$T5|pending/stage_$T5|g" "$PRIORITY_STAT_FIXTURE"
+    scheduler_order_pending_tasks log preload
+    assert_eq "stage_$T5" "${SCHEDULER_ORDERED_TASKS[0]##*/}" "emergency preload order"
+    mv "$PENDING_DIR/stage_$T5" "$PENDING_DIR/$T5"
+    sed -i "s|pending/stage_$T5|pending/$T5|g" "$PRIORITY_STAT_FIXTURE"
+    printf 'carol %s %s\n' "$((NOW-60))" "$NOW" "$NOW" "$((NOW+43201))" "$FUTURE" "$((FUTURE+60))" > "$EMERGENCY_TEST_FILE"
+    assert_eq "$T3 $T1 $T2 $T4 $T5" "$(ordered_basenames)" "expired, oversized and future grants ignored"
+    rm -f "$EMERGENCY_TEST_FILE"
 )
 
 # Ledger query helpers: only unexpired grants are visible.

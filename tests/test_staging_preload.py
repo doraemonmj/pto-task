@@ -160,6 +160,32 @@ fi
         for job in (urgent, first):
             self.assertEqual(self.wait_phase(job, "DONE")["code"], 0)
 
+    def test_emergency_gets_last_slot_without_window(self):
+        self.grant_priority()
+        self.config.with_name("taskqueue-priority.conf").unlink()
+        now = int(time.time())
+        self.config.with_name("taskqueue-priority-emergency.conf").write_text(
+            f"priority {now} {now + 300}\n"
+        )
+        stat = self.root / "bin/stat"
+        stat.write_text('#!/bin/bash\nif [[ "$1" == -c && "$2" == "%u:%a" && '
+                        '"$4" == *-emergency.conf ]]; then echo 0:644; exit; fi\n'
+                        + stat.read_text())
+        with self.config.open("a") as f:
+            f.write("MAX_STAGING_CONCURRENT=1\nSTAGING_LOOKAHEAD=0\n")
+        for name in ("first", "urgent"):
+            (self.root / ("pause-" + name)).touch()
+        first = self.eight("first")
+        urgent = self.eight("urgent")
+        self.start_daemon()
+        self.wait_for(lambda: list(self.root.glob("prepared-*")))
+        self.assertTrue((self.root / "prepared-urgent").exists())
+        self.wait_reason(first, "prepare_slots")
+        for name in ("urgent", "first"):
+            (self.root / ("pause-" + name)).unlink()
+        for job in (urgent, first):
+            self.assertEqual(self.wait_phase(job, "DONE")["code"], 0)
+
     def test_priority_without_memory_never_blocks_ready_child(self):
         first, urgent = self.priority_pair("16KiB")
         self.wait_reason(urgent, "memory_budget")

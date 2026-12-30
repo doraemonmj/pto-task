@@ -71,6 +71,22 @@ class TaskHistory(QueueFixture):
         self.assertFalse(self.archive.exists())
         self.assertIn("not_found", self.cli("--status", self.task))
 
+    def test_list_reads_each_row_independently_and_preserves_commands(self):
+        actual = pwd.getpwuid(os.getuid()).pw_name
+        self.create(self.state / "pending" / self.task,
+                    'SUBMIT_USER=ignored\nDEVICE=0,1\nCOMMAND=npu-lock 0,1 -c "echo a=b=c"\n', 0)
+        self.create(self.state / "pending" / self.child, 'COMMAND=echo second', 0)
+        self.create(self.state / "running" / (self.task + "1"),
+                    'SUBMIT_USER=test\nCOMMAND=npu-lock 2 -- bash -c "echo value=3"\nDEVICE=2\n', 0)
+        self.create(self.state / "done" / (self.task + "2"),
+                    'SUBMIT_USER=done\nCOMMAND=npu-lock 3 -- echo last=4\nEXIT_CODE=7\n', 0)
+        output = self.cli("--list")
+        self.assertIn(f"[user={actual}] [NPU:0,1] echo a=b=c", output)
+        self.assertIn(f"[user={actual}] echo second", output)
+        self.assertIn("[user=test] [NPU:2] echo value=3", output)
+        self.assertIn("[user=done] echo last=4", output)
+        self.assertNotIn("npu-lock", output)
+
     def test_hot_and_expired_and_busy(self):
         current, log = self.job(self.task, 0)
         old, output = self.job(self.child, 8)
@@ -230,6 +246,23 @@ class TaskHistory(QueueFixture):
         )
         self.cli("--clean")
         self.assertFalse(record.exists() or log.exists())
+
+    def test_known_failed_finals_archive_with_original_logs_and_expire(self):
+        db = self.state / "usage-monitor/usage.sqlite3"
+        db.parent.mkdir(mode=0o700)
+        db.touch()
+        for task, device, start, code in [(self.task, "autp", "2024-11-23T23:40:01Z", 1),
+                                           (self.child, "2", "", 137)]:
+            record, _ = self.job(task, 2)
+            self.create(record, f"SUBMIT_USER=test\nSUBMIT_TIME=2024-11-23T23:40:00Z\n"
+                        f"DEVICE={device}\nDEVICE_REQUEST_RAW={device}\nSTART_TIME={start}\n"
+                        f"FINISH_TIME=2024-11-24T00:15:00Z\nEXIT_CODE={code}\n", 2)
+        self.assertIn("已归档 2", self.cli("--clean"))
+        self.assertIn("已归档 0", self.cli("--clean"))
+        for task in (self.task, self.child):
+            self.assertIn("output " + task, self.cli("--log", task))
+        self.cli("--clean", "--days", "1")
+        self.assertFalse(any((self.state / "archive").iterdir()))
 
     def test_empty_day_and_residues(self):
         record, log = self.job(self.task, 8)

@@ -16,6 +16,7 @@ class BoostTests(QueueFixture):
     def setUp(self):
         super().setUp()
         self.ledger = self.config.with_name("taskqueue-priority-boost.conf")
+        self.emergency = self.config.with_name("taskqueue-priority-emergency.conf")
         self.client = ["bash", str(REPO / "task-submit.sh")]
         self.pending = self.state / "pending"
 
@@ -37,6 +38,90 @@ class BoostTests(QueueFixture):
 
     def tasks(self, count):
         return [self.cli("--no-device", "true") for _ in range(count)]
+
+    def test_emergency_is_opt_in_admin_only_and_expires(self):
+        self.assertIn("无有效授权", self.cli("--emergency", admin=False))
+        if os.geteuid() != 0:
+            for action in ("grant", "revoke"):
+                self.assertIn("只有 root", self.cli("--emergency", action, "root", admin=False, ok=False))
+        self.assertFalse(self.emergency.exists())
+        old = self.tasks(1)[0]
+        self.cli("--priority", "grant", "root", "--days", "1")
+        self.assertNotIn("[紧急", self.cli("--list"))
+        before = int(time.time())
+        self.cli("--emergency", "grant", "root")
+        name, start, end = self.emergency.read_text().split()
+        self.assertEqual(name, "root")
+        self.assertLessEqual(before, int(start))
+        self.assertEqual(int(end) - int(start), 300)
+        self.assertIn("root", self.cli("--emergency", "list"))
+        self.assertIn("紧急队列", self.cli("--priority", "list"))
+        new = self.tasks(1)[0]
+        listing = self.cli("--list")
+        self.assertEqual([line.split()[0] for line in listing.splitlines() if "[紧急 #" in line], [old, new])
+        self.assertIn("[紧急 #1]", listing)
+        snapshot = self.emergency.read_bytes()
+        self.cli("--emergency", "grant", "root", "--minutes", "30", ok=False)
+        self.assertEqual(self.emergency.read_bytes(), snapshot)
+        self.cli("--emergency", "revoke", "root")
+        self.assertFalse(self.emergency.exists())
+        self.assertIn("[优先 #1]", self.cli("--list"))
+        self.cli("--emergency", "grant", "root", "--minutes", "30")
+        _, start, end = self.emergency.read_text().split()
+        self.assertEqual(int(end) - int(start), 1800)
+        self.emergency.write_text(f"root {before-60} {before}\n")
+        self.assertIn("无有效授权", self.cli("--emergency"))
+        self.assertNotIn("[紧急", self.cli("--list"))
+        self.assertIn("[优先 #1]", self.cli("--list"))
+
+    def test_emergency_twelve_hour_grant_survives_other_updates(self):
+        self.cli("--emergency", "grant", "root", "--minutes", "720")
+        row = self.emergency.read_text().strip()
+        name, start, end = row.split()
+        self.assertEqual(name, "root")
+        self.assertEqual(int(end) - int(start), 43200)
+        self.assertIn("root", self.cli("--emergency", "list"))
+        self.cli("--emergency", "grant", "root", "--minutes", "720", ok=False)
+        self.cli("--emergency", "grant", "nobody", "--minutes", "31")
+        self.assertIn(row, self.emergency.read_text().splitlines())
+        self.cli("--emergency", "revoke", "root")
+        self.assertNotIn("root", self.cli("--emergency", "list"))
+        self.assertIn("nobody", self.cli("--emergency", "list"))
+
+    def test_emergency_rejects_invalid_grants_and_unsafe_ledgers(self):
+        for args in [(), ("root", "--days", "1"), ("bad/name",), ("root", "other"),
+                     ("nonexistent-queue-user-for-test",), ("root", "--minutes", "-1"),
+                     ("root", "--minutes", "0"), ("root", "--minutes", "721"),
+                     ("root", "--minutes", "0720"), ("root", "--minutes", "9999")]:
+            self.cli("--emergency", "grant", *args, ok=False)
+        self.assertFalse(self.emergency.exists())
+        self.cli("--emergency", "grant", "root", "--minutes", "1")
+        self.emergency.chmod(0o666)
+        self.assertIn("无有效授权", self.cli("--emergency"))
+        self.cli("--emergency", "revoke", "root", ok=False)
+        self.emergency.chmod(0o644)
+        with self.config.open("a") as f:
+            f.write("PRIORITY_AGING_SECONDS=0\n")
+        self.assertIn("无有效授权", self.cli("--emergency"))
+        self.cli("--emergency", "revoke", "root")
+        self.cli("--emergency", "grant", "root", ok=False)
+        self.assertFalse(self.emergency.exists())
+
+    def test_concurrent_emergency_grants_cannot_renew(self):
+        command = self.admin_prefix() + self.client + ["--emergency", "grant", "root"]
+        children = [self.spawn(command) for _ in range(3)]
+        self.assertEqual(sorted(p.wait(timeout=10) for p in children), [0, 1, 1])
+        self.assertEqual(len(self.emergency.read_text().splitlines()), 1)
+
+    def test_concurrent_emergency_updates_preserve_other_grants(self):
+        command = self.admin_prefix() + self.client + ["--emergency"]
+        self.cli("--emergency", "grant", "root", "--minutes", "1")
+        children = [self.spawn(command + args) for args in
+                    (["grant", "nobody"], ["revoke", "root"])]
+        self.assertEqual([p.wait(timeout=10) for p in children], [0, 0])
+        self.assertEqual([row.split()[0] for row in self.emergency.read_text().splitlines()], ["nobody"])
+        self.cli("--emergency", "revoke", "nobody")
+        self.assertFalse(self.emergency.exists())
 
     def test_ordinary_user_cannot_change_boosts(self):
         task = "task_20261226_163202_12345"

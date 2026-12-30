@@ -598,6 +598,19 @@ scheduler_host_is_full() {
     (( found ))
 }
 
+# The daemon counts distinct cards. A longer explicit list contains duplicates.
+scheduler_valid_device_request() {
+    local request=$1 distinct=$2 separators
+    case "$request" in
+        ""|none|auto) return 0 ;;
+        auto:*) [[ "$request" =~ ^auto:[1-9][0-9]{0,17}$ ]] ;;
+        *)
+            separators=${request//[^,]/}
+            [[ "$request" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ &&
+               "$distinct" == "$((1 + ${#separators}))" ]] ;;
+    esac
+}
+
 # Traverse the pending queue once. Policy modules see a stable per-task snapshot
 # and return exactly one decision; all mutation remains in daemon core.
 scheduler_schedule_tick() {
@@ -636,6 +649,12 @@ scheduler_schedule_tick() {
         task_id=$(basename "$task_file")
         pending_request=$(read_field DEVICE "$task_file" || true)
         pending_device_count=$(device_request_count "$pending_request")
+        # Older clients can publish a typo as an explicit device. Reject it
+        # before either policy can start it or create a reservation for it.
+        if ! scheduler_valid_device_request "$pending_request" "$pending_device_count"; then
+            scheduler_reject_pending_task "$task_file" "$task_id" "invalid or duplicate device request"
+            continue
+        fi
         if [[ -n "$waiting_priority" ]] &&
            (( pending_device_count <= 0 || pending_device_count >= backfill_below )); then
             continue
@@ -688,7 +707,8 @@ scheduler_schedule_tick() {
             defer)
                 # A waiting emergency request keeps its place even when an
                 # earlier member of the same batch started during this tick.
-                if (( index >= SCHEDULER_BOOST_COUNT && priority_started && pending_device_count > 1 )) &&
+                if (( index >= SCHEDULER_EMERGENCY_COUNT + SCHEDULER_BOOST_COUNT &&
+                      priority_started && pending_device_count > 1 )) &&
                    [[ "$task_file" == "$waiting_priority" ]]; then
                     case "$SCHEDULER_DECISION_REASON" in
                         device_in_use|no_free_device|reservation_created)

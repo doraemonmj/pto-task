@@ -344,6 +344,9 @@ staged job counts once from parent submission until its child is claimed.
 CPU-only jobs and running jobs take no positions. For example, a four-card
 parent behind a single-card and a two-card request can apply for memory.
 A new request in fourth place waits without reserving memory.
+With `STAGING_LOOKAHEAD=0`, all waiting parents remain eligible. Emergency
+parents get first access to available memory and preparation slots, and
+other parents keep their previous order.
 
 Each pass checks eligible parents in queue order against the remaining
 memory budget and preparation slots. A later priority submission can move
@@ -383,7 +386,32 @@ is unchanged.
 
 ### Priority queue
 
-#### Emergency task ordering
+#### Emergency queue
+
+Reserve this queue for emergencies. No account has access by default. Only
+root can grant or revoke access. The default is five minutes, adjustable
+with `--minutes N` from 1 to 720 (12 hours). Active grants cannot be extended.
+
+```bash
+sudo task-submit --emergency grant alice
+task-submit --emergency list
+sudo task-submit --emergency revoke alice
+```
+
+Existing and new pending requests from the account automatically take the
+front positions in publication order. The scheduler checks file ownership
+and re-reads `config/taskqueue-priority-emergency.conf` each tick. Rows contain
+`user granted_epoch expiry_epoch`. Changes are logged under `pto-task`.
+Regular priority grants and aging never confer emergency access.
+
+`--list` shows emergency ranks such as `[紧急 #1]` before individual boosts,
+regular priority and ordinary requests. Preload planning honors the same tier.
+An emergency head waiting for cards blocks backfill. Running work continues
+and all admission and resource limits still apply. Expiry or revocation
+restores the original queue eligibility. `PRIORITY_AGING_SECONDS=0` disables
+all priority ordering and prevents new emergency grants.
+
+#### Individual task boosts
 
 Only root can move one or more pending requests to the front or undo that move.
 Copy IDs from the Pending section of `task-submit --list`. For a staged job,
@@ -395,7 +423,7 @@ task-submit --priority list
 sudo task-submit --priority unboost <task-id-1>
 ```
 
-Each batch takes the front positions in argument order for 30 minutes.
+Each batch follows the emergency queue in argument order for 30 minutes.
 Boosting again moves only the selected requests and refreshes their deadlines.
 Duplicate, invalid or non-pending IDs reject the entire batch. All IDs in an
 `unboost` request must have an active boost. Any user can check expiry times
