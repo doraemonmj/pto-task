@@ -9,7 +9,7 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 
 PENDING_DIR="$TEST_ROOT/pending"
 FAKE_BIN="$TEST_ROOT/fake-bin"
-mkdir -p "$PENDING_DIR" "$FAKE_BIN"
+mkdir -p "$PENDING_DIR" "$FAKE_BIN" "$TEST_ROOT/running" "$TEST_ROOT/done"
 LOG_FILE="$TEST_ROOT/scheduler.log"
 PRIORITY_FILE="$TEST_ROOT/priority.conf"
 PRIORITY_STAT_FIXTURE="$TEST_ROOT/stat.fixture"
@@ -170,9 +170,9 @@ list_conf="$TEST_ROOT/taskqueue.conf"
 printf 'STATE_DIR="%s"\n' "$TEST_ROOT" > "$list_conf"
 ln -s "$PRIORITY_FILE" "$TEST_ROOT/taskqueue-priority.conf"
 list_pending_rows() {
-    TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list |
+    TASKQUEUE_CONF="$list_conf" bash "$REPO_DIR/task-submit.sh" --list "$@" |
         awk '/^排队中$/{pending=1;next} /^最近完成$/{pending=0}
-             pending && $2 ~ /^task_/ {
+             pending && $1 ~ /^#[0-9]+$/ {
                  rank = match($0, /\[优先 #[0-9]+\]/) ? substr($0, RSTART, RLENGTH) : "-"
                  print $2, rank
              }'
@@ -210,6 +210,20 @@ add_entry "$T2" carol 2000
 add_entry "$T3" bob 2100
 grant bob "$FUTURE" "$((NOW - 60))"
 assert_eq "$T3 $T2 $T1" "$(ordered_basenames)" "late grant respects prior aging"
+
+# Keep the scheduler, the five detailed entries and the compact tail in
+# agreement across a late grant, prior aging and both ID formats.
+add_entry 0101ee000004 bob 70
+add_entry 0101ee000005 bob 65
+add_entry 0101ee000006 bob 30
+add_entry 0101ee000007 carol 10
+for id in 0101ee00000{4..7}; do make_task "$id"; done
+expected_order="$T3 $T2 $T1 0101ee000004 0101ee000005 0101ee000006 0101ee000007"
+assert_eq "$expected_order" "$(ordered_basenames)" "mixed IDs preserve entry order"
+expected_rows=$(printf '%s\n' "$T3 [优先 #1]" "$T2 [优先 #2]" "$T1 [优先 #3]" \
+    "0101ee000004 [优先 #4]" "0101ee000005 [优先 #5]" "0101ee000006 [优先 #6]" "0101ee000007 -")
+assert_eq "$expected_rows" "$(list_pending_rows)" "priority order across the compact boundary"
+assert_eq "$expected_rows" "$(list_pending_rows --all)" "expanded queue preserves ranks"
 
 # Aging disabled: the mechanism is off entirely, including grant evaluation,
 # so no file metadata is read at all.

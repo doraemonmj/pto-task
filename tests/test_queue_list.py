@@ -47,6 +47,19 @@ class QueueListTests(QueueFixture):
                                         (0, 0, 0), {}, 0, {}, "", 5))
             self.assertEqual([call.args[2] for call in explain.call_args_list], names[:5])
 
+    def test_execution_time_ignores_queue_wait_and_invalid_intervals(self):
+        for i, start in enumerate(("", "10:31:00", "10:30:00")):
+            record = self.state / "done" / f"0101ee00000{i}"
+            record.write_text(
+                "SUBMIT_USER=alice\nSUBMIT_TIME=2026-01-01T10:00:00Z\n"
+                + (f"START_TIME=2026-01-01T{start}Z\n" if start else "")
+                + "FINISH_TIME=2026-01-01T10:30:18Z\nEXIT_CODE=0\n"
+            )
+        for options in ((), ("--all",)):
+            output = self.listing(*options)
+            for i, expected in enumerate(("—", "—", "18s")):
+                self.assertRegex(output, rf"0101ee00000{i} +alice +{expected} +成功")
+
     def test_commands_keep_both_ends_and_fit_the_terminal(self):
         path = self.state / "running" / "task_20260101_120000_123"
         path.write_text("SUBMIT_USER=test\nDEVICE=none\nCOMMAND=python " + "测试" * 45 + " --case last\n")
