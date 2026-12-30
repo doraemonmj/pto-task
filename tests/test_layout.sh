@@ -72,6 +72,8 @@ grep -Fq "export GCC15_ROOT=''" <<< "$installed_pypto_exports"
 [[ -f "$INSTALL_ROOT/app/schedulers/pool_aware_reservation.sh" ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers")" == 755 ]]
 [[ -f "$INSTALL_ROOT/app/schedulers/_priority.sh" ]]
+[[ -f "$INSTALL_ROOT/app/task_ids.py" ]]
+[[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_task_ids.sh")" == 644 ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_runtime_caps.sh")" == 644 ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_core.sh")" == 644 ]]
 [[ "$(stat -c %a "$INSTALL_ROOT/app/schedulers/_priority.sh")" == 644 ]]
@@ -192,7 +194,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
 fi
 "$BIN_DIR/task-submit" 'true' >/dev/null
 "$BIN_DIR/pto-task" 'true' >/dev/null
-compgen -G "$INSTALL_ROOT/state/pending/task_*" >/dev/null
+compgen -G "$INSTALL_ROOT/state/pending/[0-9]???_????????" >/dev/null
 
 # Task metadata is shared for queue listings, while environment snapshots stay
 # private, regardless of the submitting user's umask.
@@ -380,7 +382,7 @@ LOGS_DIR="$REPO_DIR/runtime/logs"
 MAX_CONCURRENT=1
 EOF
 "$REPO_DIR/task-submit.sh" 'true' >/dev/null
-compgen -G "$REPO_DIR/runtime/state/pending/task_*" >/dev/null
+compgen -G "$REPO_DIR/runtime/state/pending/[0-9]???_????????" >/dev/null
 "$REPO_DIR/task-submit.sh" --stats --days 1 >/dev/null
 
 # A daemon-provided lock state must override submitted configuration.

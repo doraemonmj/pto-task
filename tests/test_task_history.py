@@ -87,6 +87,31 @@ class TaskHistory(QueueFixture):
         self.assertIn("[user=done] echo last=4", output)
         self.assertNotIn("npu-lock", output)
 
+    def test_short_and_legacy_history_coexist(self):
+        short = "1231_a12b3456"
+        self.job(short, 3, 7)
+        self.job(self.task, 3, 17)
+        before = self.cli("--stats")
+        self.cli("--clean")
+        self.assertTrue((self.state / "archive/1231" / short).is_file())
+        self.assertTrue((self.archive / self.task).is_file())
+        self.assertEqual(before, self.cli("--stats"))
+        for task, result in [(short, 7), (self.task, 17)]:
+            self.assertIn("output " + task, self.cli("--log", task))
+            self.assertIn(f"exit={result}", self.cli("--status", task))
+            self.assertIn("output " + task, self.cli("--wait", task, result=result))
+
+    def test_short_cleanup_skips_year_folders_and_keeps_leap_day(self):
+        unrelated = self.state / "archive/2026"
+        unrelated.mkdir(parents=True)
+        task = "0229_a12b3456"
+        self.job(task, 3)
+        self.cli("--clean")
+        self.assertIn("output " + task, self.cli("--log", task))
+        self.cli("--clean", "--days", "1")
+        self.assertFalse((self.state / "archive/0229").exists())
+        self.assertTrue(unrelated.is_dir())
+
     def test_hot_and_expired_and_busy(self):
         current, log = self.job(self.task, 0)
         old, output = self.job(self.child, 8)
@@ -161,6 +186,13 @@ class TaskHistory(QueueFixture):
         self.assertRegex(self.cli("--list"), r"—\s+exit=124\s+\[user=alice\] \[父任务\] \[memory_timeout\]")
 
     def test_staged_across_dates(self):
+        self.check_staged_across_dates()
+
+    def test_short_staged_across_new_year(self):
+        self.task, self.child = "1231_f00d1234", "0101_0001beef"
+        self.check_staged_across_dates()
+
+    def check_staged_across_dates(self):
         stage = self.state / "staging"
         child, log = self.job(self.child, 9, 7)
         link = self.create(stage / "children" / self.child, self.task, 9)

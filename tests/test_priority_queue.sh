@@ -105,7 +105,7 @@ add_entry() {
 }
 
 reset_case() {
-    rm -f "$PENDING_DIR"/task_*
+    rm -f "$PENDING_DIR"/{task_*,$QUEUE_SHORT_GLOB}
     rm -f "$PRIORITY_TEST_BOOST"
     : > "$PRIORITY_STAT_FIXTURE"
     rm -f "$PRIORITY_STAT_CALLS"
@@ -303,6 +303,42 @@ add_entry "$LATER" alice 10 900000001
 grant bob "$FUTURE"
 printf 'alice %s %s\n' "$FUTURE" "$PAST" >> "$PRIORITY_FILE"
 assert_eq "$LATER $EARLIER" "$(ordered_basenames)" "equal timestamps use task ID"
+
+# Mixed queues use one metadata batch, even when IDs are in reverse order.
+reset_case
+SHORT_FIRST=1231_ffffffff
+SHORT_LAST=0101_00000000
+make_task "$SHORT_FIRST"
+make_task "$SHORT_LAST"
+make_task "$OLD"
+add_entry "$SHORT_LAST" alice 10 900000002
+add_entry "$OLD" alice 10 900000001
+add_entry "$SHORT_FIRST" bob 10 900000001
+assert_eq "$SHORT_FIRST $OLD $SHORT_LAST" "$(ordered_basenames)" "mixed FIFO and exact ties"
+assert_eq "called" "$(cat "$PRIORITY_STAT_CALLS")" "mixed FIFO reuses the priority stat batch"
+grant alice "$FUTURE"
+assert_eq "$OLD $SHORT_LAST $SHORT_FIRST" "$(ordered_basenames)" "mixed priority FIFO"
+
+# Emergency access overrides a per-ID boost without losing its original rank.
+printf '%s %s900000001 %s000000000\n' "$SHORT_FIRST" "$((NOW-10))" "$FUTURE" > "$PRIORITY_TEST_BOOST"
+printf 'alice %s %s\n' "$NOW" "$((NOW+300))" > "$EMERGENCY_TEST_FILE"
+scheduler_order_pending_tasks
+assert_eq "2 1 3" "$SCHEDULER_EMERGENCY_COUNT $SCHEDULER_BOOST_COUNT $SCHEDULER_PRIORITY_COUNT" "mixed emergency counts"
+assert_eq "$OLD $SHORT_LAST $SHORT_FIRST" "$(ordered_basenames)" "mixed emergency FIFO ahead of boost"
+rm -f "$EMERGENCY_TEST_FILE"
+assert_eq "$SHORT_FIRST $OLD $SHORT_LAST" "$(ordered_basenames)" "mixed boost restored after revocation"
+
+# Already ordered IDs with a shared ctime need no external sort.
+reset_case
+make_task "$SHORT_FIRST"
+make_task "$SHORT_LAST"
+add_entry "$SHORT_FIRST" bob 10 900000001
+add_entry "$SHORT_LAST" bob 10 900000001
+(
+    sort() { return 1; }
+    scheduler_order_pending_tasks || fail "ordered short IDs invoked sort"
+    assert_eq "$PENDING_DIR/$SHORT_LAST $PENDING_DIR/$SHORT_FIRST" "${SCHEDULER_ORDERED_TASKS[*]}" "ordered short IDs"
+)
 
 # Check both total and partial stat failure through dispatch. The known task
 # is runnable, but the unread task may outrank it.

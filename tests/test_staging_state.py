@@ -35,6 +35,23 @@ class StateTests(unittest.TestCase):
         store.reconcile()
         return store
 
+    def test_child_id_stays_reserved_until_reverse_link_is_published(self):
+        store = self.store
+        store.transition(self.job, "STAGING")
+        with mock.patch.object(scheduler, "atomic", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                scheduler.allocate_child(store, self.job)
+        job = store.active_job(PARENT)
+        child = job["child"]
+        self.assertRegex(child, r"^[0-9]{4}_[0-9a-f]{8}$")
+        claim = store.pending / f".{child}.task.tmp"
+        self.assertTrue(claim.exists())
+        with mock.patch.object(scheduler, "prepare"):
+            scheduler.advance(store, job, budget=4096, mode="root", grace=1,
+                              cleanup_grace=1, wait_reason=None)
+        self.assertEqual(store.parent_of(child), PARENT)
+        self.assertFalse(claim.exists())
+
     def test_same_id_in_two_queues(self):
         other = self.queue("second")
         other.save(dict(self.job, reserved=8192))

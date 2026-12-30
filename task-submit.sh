@@ -14,10 +14,6 @@
 #   task-submit --maintenance [on|off|status]       维护模式管理
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# shellcheck source=schedulers/_priority.sh
-if [[ -f "$SCRIPT_DIR/schedulers/_priority.sh" ]]; then
-    source "$SCRIPT_DIR/schedulers/_priority.sh"
-fi
 # Keep monitoring entirely outside configuration, admission and submission.
 # In particular TASKQUEUE_CONF and the caller's project/environment are ignored.
 if [[ "${1:-}" == --monitor || ( "${1:-}" == --json && "${2:-}" == --monitor ) ]]; then
@@ -95,9 +91,20 @@ install_error() {
     return 1
 }
 
+if [[ ! -r "$SCRIPT_DIR/schedulers/_task_ids.sh" ]]; then
+    install_error "无法读取 $SCRIPT_DIR/schedulers/_task_ids.sh"
+    exit 1
+fi
+# shellcheck source=schedulers/_priority.sh
+if [[ -f "$SCRIPT_DIR/schedulers/_priority.sh" ]]; then
+    source "$SCRIPT_DIR/schedulers/_priority.sh" || exit 1
+else
+    source "$SCRIPT_DIR/schedulers/_task_ids.sh" || exit 1
+fi
+
 client_python() {
     local file
-    for file in "$SCRIPT_DIR/$1" "$SCRIPT_DIR/staging_store.py"; do
+    for file in "$SCRIPT_DIR/$1" "$SCRIPT_DIR/staging_store.py" "$SCRIPT_DIR/task_ids.py"; do
         [[ -r "$file" && -f "$file" ]] || { install_error "无法读取 $file"; return 1; }
     done
     command -p -v python3 || install_error "找不到系统 python3"
@@ -114,9 +121,11 @@ stage_cli() {
 
 is_staged() {
     local id=$1
+    local day=${id:0:4}
+    [[ "$id" == task_* ]] && day=${id:5:8}
     [[ -f "$PENDING_DIR/stage_$id" || -f "$STAGE_DIR/active/$id" ||
        -f "$STAGE_DIR/history/$id" || -f "$STAGE_DIR/children/$id" ||
-       -f "$STATE_DIR/archive/${id:5:8}/$id.parent" || -f "$STATE_DIR/archive/${id:5:8}/$id.child" ]]
+       -f "$STATE_DIR/archive/$day/$id.parent" || -f "$STATE_DIR/archive/$day/$id.child" ]]
 }
 LOCK_DEVICE=""
 FREQ_MHZ=""
@@ -1419,7 +1428,7 @@ fi
 # 校验 task-id 格式，防止路径穿越
 validate_task_id() {
     local id="$1"
-    if [[ ! "$id" =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ ]]; then
+    if [[ ! "$id" =~ ^${QUEUE_TASK_ID_PATTERN}$ ]]; then
         echo "${C_RED}错误: 无效的 task-id 格式${C_RESET}" >&2
         exit 1
     fi
@@ -1576,7 +1585,6 @@ request_task_cancel() {
 # Called only inside submit_task's subshell, before the task is visible.
 submit_write_failed() {
     queue_write_error "$1，任务未提交" "$2"
-    rm -f -- "${unpublished[@]}"
     exit 1
 }
 
@@ -1623,14 +1631,17 @@ submit_task() {
         echo "${C_YELLOW}提示: 命令里检测到编译/安装步骤。编译、依赖安装、生成输入应在占卡外先完成，占卡任务只跑上板用例。详见 task-submit --skill${C_RESET}" >&2
     fi
 
-    local task_id="task_$(date +%Y%m%d_%H%M%S)_${$}${RANDOM}"
+    local task_id
+    task_id=$(queue_reserve_id "$STATE_DIR" "$LOGS_DIR") || exit 1
     local queue_id="$task_id"
     [[ "$STAGE_REQUEST" == true ]] && queue_id="stage_$task_id"
     local task_file="$PENDING_DIR/$queue_id"
     local task_file_tmp="$PENDING_DIR/.${task_id}.task.tmp"
     local env_snapshot="$PENDING_DIR/.${task_id}.env.tmp"
-    local -a unpublished=("$task_file_tmp")
-
+    # The EXIT trap runs after function locals unwind in the submit subshell.
+    # Add the private snapshot only after we have successfully created it.
+    unpublished=("$task_file_tmp")
+    trap 'rm -f -- "${unpublished[@]}"' EXIT
     cat > "$task_file_tmp" <<EOF
 SUBMIT_USER=$(whoami)
 SUBMIT_TIME=$(date -Iseconds)
@@ -1745,14 +1756,10 @@ EOF
         done < "$envfile"
     done
 
-    # 先发布私有环境快照，最后原子发布 task_* 文件；daemon 只会看到完整任务，
+    # 先发布私有环境快照，最后原子发布任务文件，daemon 只会看到完整任务，
     # 不会在环境快照尚未写完时提前接管。
     if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
-        run_submit_limits submit "$STATE_DIR" "$task_id" "$queue_id" || {
-            local rc=$?
-            rm -f -- "$env_snapshot" "$task_file_tmp"
-            return "$rc"
-        }
+        run_submit_limits submit "$STATE_DIR" "$task_id" "$queue_id" || exit "$?"
     elif ! mv "$env_snapshot" "$PENDING_DIR/${queue_id}.env"; then
         submit_write_failed "无法发布环境快照" "$PENDING_DIR/${queue_id}.env"
     elif ! mv "$task_file_tmp" "$task_file"; then
@@ -1760,20 +1767,25 @@ EOF
         submit_write_failed "无法发布任务文件" "$task_file"
     fi
 
+    trap - EXIT
     echo "$task_id"
 }
 
 # Resolve live paths first. The ID date also handles jobs spanning midnight.
 result_path() {
     local id=$1
-    [[ -f "$DONE_DIR/$id" || -f "$STATE_DIR/archive/${id:5:8}/$id" ]]
+    local day=${id:0:4}
+    [[ "$id" == task_* ]] && day=${id:5:8}
+    [[ -f "$DONE_DIR/$id" || -f "$STATE_DIR/archive/$day/$id" ]]
 }
 
 # Open the file before streaming anything. A rename can invalidate a path
 # selected by an earlier existence check, but an open descriptor stays valid.
 open_history() {
     local id=$1 primary=$2 suffix=$3 path
-    for path in "$primary/$id$suffix" "$STATE_DIR/archive/${id:5:8}/$id$suffix"; do
+    local day=${id:0:4}
+    [[ "$id" == task_* ]] && day=${id:5:8}
+    for path in "$primary/$id$suffix" "$STATE_DIR/archive/$day/$id$suffix"; do
         [[ -f "$path" && ! -L "$path" ]] || continue
         if { exec {history_fd}<"$path"; } 2>/dev/null; then return 0; fi
         # A concurrent archive move can remove the first path. Try the
@@ -2079,11 +2091,11 @@ find_tasks() {
         exit 1
     fi
     local d f cmd tid
-    if [[ -d "$STAGE_DIR" ]] || compgen -G "$PENDING_DIR/stage_task_*" >/dev/null; then
+    if [[ -d "$STAGE_DIR" ]] || compgen -G "$PENDING_DIR/stage_*" >/dev/null; then
         stage_cli find -- "$pattern"
     fi
     for d in "$PENDING_DIR" "$RUNNING_DIR"; do
-        for f in "$d"/task_*; do
+        for f in "$d"/{task_*,$QUEUE_SHORT_GLOB}; do
             [[ -f "$f" ]] || continue
             [[ "$f" == *.env ]] && continue
             cmd=$(grep -m1 "^COMMAND=" "$f" 2>/dev/null | cut -d= -f2-)
@@ -2155,7 +2167,7 @@ clean_tasks() {
     stage_cli clean "$CLEAN_DAYS" "${flags[@]}" || return 1
     # Telemetry outlives the short-lived done/ records, but is bounded to 35 days.
     if [[ "$(id -u)" -eq 0 && -d "$STATE_DIR/usage/tasks" ]]; then
-        find "$STATE_DIR/usage/tasks" -maxdepth 1 -type f -name 'task_*.json' -mmin +50400 -delete
+        find "$STATE_DIR/usage/tasks" -maxdepth 1 -type f \( -name 'task_*.json' -o -name "$QUEUE_SHORT_GLOB.json" \) -mmin +50400 -delete
     fi
 }
 
@@ -2756,7 +2768,7 @@ list_tasks() {
     if (( ${#stage_rows[@]} > 1 )); then
         local row
         for row in "${stage_rows[@]:1}"; do
-            if [[ "$row" =~ ^@(task_[0-9]{8}_[0-9]{6}_[0-9]+)[[:space:]](STARTING|RUNNING)$ ]]; then
+            if [[ "$row" =~ ^@${QUEUE_TASK_ID_PATTERN}[[:space:]](STARTING|RUNNING)$ ]]; then
                 child_phases["${BASH_REMATCH[1]}"]=${BASH_REMATCH[2]}
                 continue
             fi
@@ -2776,7 +2788,7 @@ list_tasks() {
         pending_files=("${SCHEDULER_ORDERED_TASKS[@]}")
         priority_count=$SCHEDULER_PRIORITY_COUNT
     else
-        pending_files=("$PENDING_DIR"/task_*)
+        pending_files=("$PENDING_DIR"/{task_*,$QUEUE_SHORT_GLOB})
         echo "  优先队列顺序暂不可用"
     fi
     if (( ${#pending_files[@]} )); then
@@ -2808,15 +2820,15 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_CYAN}%-38s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
+            printf "  ${C_CYAN}%-13s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
         done
         echo ""
     fi
 
     # Running
-    local running_files=("$RUNNING_DIR"/task_*)
+    local running_files=("$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB})
     echo "${C_BOLD}=== Running ===${C_RESET}"
-    if [[ -f "${running_files[0]}" ]]; then
+    if (( ${#running_files[@]} )); then
         for f in "${running_files[@]}"; do
             [[ -f "$f" ]] || continue
             [[ "$f" == *.env ]] && continue
@@ -2838,7 +2850,7 @@ list_tasks() {
             local dev_tag=""
             [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
             [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_YELLOW}%-38s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
+            printf "  ${C_YELLOW}%-13s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
             if [[ -f "$STATE_DIR/usage/tasks/$tid.json" ]]; then
                 printf '    '
                 python3 -I "$SCRIPT_DIR/device_usage.py" read "$STATE_DIR" "$tid" || true
@@ -2906,7 +2918,7 @@ list_tasks() {
                 status_color="$C_RED"
                 status_text="exit=$exit_code"
             fi
-            printf "  %-38s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s%s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$tag" "$cmd"
+            printf "  %-13s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s%s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$tag" "$cmd"
         done <<< "$done_files"
         echo ""
     fi

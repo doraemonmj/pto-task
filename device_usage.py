@@ -19,6 +19,11 @@ import subprocess
 import sys
 import time
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from task_ids import SHORT
+
 MAX_BYTES = 256 * 1024
 MAX_DEVICES = 64
 MAX_EVENTS = 16
@@ -491,7 +496,7 @@ def prepare(state, task_id, user, devices=()):
 
 
 def read_snapshot(state, task_id, now=None):
-    if not re.fullmatch(r'task_[0-9_]+', task_id):
+    if not re.fullmatch(r'task_[0-9_]+|' + SHORT, task_id):
         raise ValueError('invalid task id')
     fd = os.open(state / 'usage/tasks' / (task_id + '.json'),
                  os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -568,7 +573,9 @@ def records(state, now):
         try:
             with os.scandir(state / 'usage/tasks') as entries:
                 for entry in entries:
-                    if not entry.name.startswith('task_') or not entry.name.endswith('.json'):
+                    if not entry.name.endswith('.json') or not (
+                        entry.name.startswith('task_') or re.fullmatch(SHORT, entry.name[:-5])
+                    ):
                         continue
                     try:
                         yield read_snapshot(state, entry.name[:-5], now)
@@ -818,7 +825,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode == 'prepare':
-            if not re.fullmatch(r'task_[0-9_]+', args.task_id):
+            if not re.fullmatch(r'task_[0-9_]+|' + SHORT, args.task_id):
                 raise ValueError('invalid task id')
             prepare(args.state, args.task_id, args.user, args.devices.split(',') if args.devices else ())
             return 0

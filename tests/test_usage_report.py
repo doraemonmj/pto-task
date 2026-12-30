@@ -59,11 +59,14 @@ class UsageReportTest(unittest.TestCase):
             for suffix in ('', '.log', '.parent', '.child'):
                 (day / (task + suffix)).write_text('SUBMIT_USER=alice\nDEVICE=0\n'
                     'START_TIME=2026-11-01T01:00:00+00:00\nFINISH_TIME=2026-11-01T02:00:00+00:00\n')
+            short = '1101_0000abcd'
+            (day.parent / '1101').mkdir()
+            (day.parent / '1101' / short).write_text((day / task).read_text())
             db = usage.database(root / 'usage.sqlite3')
             self.addCleanup(db.close)
             now = usage.ts('2026-11-02T01:00:00+00:00')
-            self.assertEqual(usage.collect(db, root, '', now=now), (1, 0))
-            self.assertEqual(db.execute('SELECT task_id FROM tasks').fetchall(), [(task,)])
+            self.assertEqual(usage.collect(db, root, '', now=now), (2, 0))
+            self.assertCountEqual(db.execute('SELECT task_id FROM tasks').fetchall(), [(task,), (short,)])
 
     def test_dst_day_uses_local_calendar_boundaries(self):
         with tempfile.TemporaryDirectory() as temp:

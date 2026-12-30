@@ -469,8 +469,10 @@ done
 
 install_app_file "$SCRIPT_DIR/queue_errors.py" "$APP_DIR/queue_errors.py" 644
 install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
+install_app_file "$SCRIPT_DIR/schedulers/_task_ids.sh" "$SCHEDULER_APP_DIR/_task_ids.sh" 644
+install_app_file "$SCRIPT_DIR/schedulers/_priority.sh" "$SCHEDULER_APP_DIR/_priority.sh" 644
 # Install dependencies before replacing the isolated Python entry points.
-for module in task_staging staging_store task_history staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do
+for module in task_ids task_staging staging_store task_history staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do
     install_app_file "$SCRIPT_DIR/$module.py" "$APP_DIR/$module.py" 644
 done
 install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
@@ -479,12 +481,11 @@ install_app_file "$SCRIPT_DIR/pypto-setup.sh" "$APP_DIR/pypto-setup" 755
 # replace the daemon last. Policy modules retain an API-v1 upgrade bridge, so
 # every intermediate state remains restartable if a file-by-file installation
 # is interrupted.
-install_app_file "$SCRIPT_DIR/schedulers/_priority.sh" "$SCHEDULER_APP_DIR/_priority.sh" 644
 install_app_file "$SCRIPT_DIR/schedulers/_core.sh" "$SCHEDULER_APP_DIR/_core.sh" 644
 for scheduler_source in "$SCRIPT_DIR"/schedulers/*.sh; do
     [[ -f "$scheduler_source" ]] || continue
     case "$(basename "$scheduler_source")" in
-        _core.sh|_priority.sh|_runtime_caps.sh) continue ;;
+        _core.sh|_priority.sh|_task_ids.sh|_runtime_caps.sh) continue ;;
     esac
     install_app_file "$scheduler_source" "$SCHEDULER_APP_DIR/$(basename "$scheduler_source")" 644
 done

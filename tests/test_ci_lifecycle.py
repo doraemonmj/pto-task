@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 
+from task_ids import ID
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -106,7 +108,7 @@ class QueueFixture(unittest.TestCase):
 
     def submit(self, command='sleep 60', ci=True, run=True):
         before = {p.name for directory in ('pending', 'running', 'done')
-                  for p in (self.state / directory).glob('task_*') if p.suffix != '.env'}
+                  for p in (self.state / directory).iterdir() if ID.fullmatch(p.name)}
         args = ['bash', str(REPO / 'task-submit.sh'), '--no-device', '--max-time', '0']
         if run:
             args.append('--run')
@@ -115,8 +117,8 @@ class QueueFixture(unittest.TestCase):
 
         def submitted():
             for directory in ('pending', 'running', 'done'):
-                for path in (self.state / directory).glob('task_*'):
-                    if path.suffix != '.env' and path.name not in before:
+                for path in (self.state / directory).iterdir():
+                    if ID.fullmatch(path.name) and path.name not in before:
                         return path.name
             return None
 
@@ -392,7 +394,7 @@ class CiLifecycleTests(QueueFixture):
         rm = self.root / 'bin/rm'
         rm.write_text(
             '#!/bin/bash\n'
-            'if [[ "$1" == -f && "$2" == "$CI_TEST_ROOT/state/pending/"task_* && "$2" != *.env ]]; then\n'
+            'if [[ "$1" == -f && "$2" == "$CI_TEST_ROOT/state/pending/"[0-9]* && "$2" != *.env ]]; then\n'
             '  task=${2##*/}\n'
             '  /usr/bin/mv "$2" "$CI_TEST_ROOT/state/running/$task"\n'
             '  /usr/bin/mv "$2.env" "$CI_TEST_ROOT/state/running/$task.env"\n'

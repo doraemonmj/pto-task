@@ -155,7 +155,7 @@ class StagingTests(StagingFixture):
         self.assertIn(task, self.call("--list"))
         self.assertFalse((self.stage / "jobs" / task).exists())
         self.assertFalse(list((self.state / "pending").glob("*")))
-        self.assertFalse(list((self.state / "running").glob("task_*")))
+        self.assertFalse(list((self.state / "running").glob("[0-9]???_????????")))
 
     def test_two_parents_and_limits(self):
         for key in ("one", "two"):
@@ -164,8 +164,8 @@ class StagingTests(StagingFixture):
         first, second, third = [self.call(*self.args(key)) for key in ("one", "two", "three")]
         self.wait_for(lambda: self.state_of(first).get("child") and self.state_of(second).get("child"))
         self.wait_phase(third, "WAIT_MEMORY")
-        self.assertFalse(list((self.state / "running").glob("task_*")))
-        self.assertFalse(list((self.state / "pending").glob("task_*")))
+        self.assertFalse(list((self.state / "running").glob("[0-9]???_????????")))
+        self.assertFalse(list((self.state / "pending").glob("[0-9]???_????????")))
         self.assertEqual(self.call("--find", "case.py").splitlines(), sorted([first, second, third]))
         listing = self.call("--list")
         self.assertIn("WAIT_DATA", listing)
@@ -190,7 +190,7 @@ class StagingTests(StagingFixture):
         listing = self.call("--list")
         self.assertIn(f"[RUNNING parent={task}]", listing)
         self.assertRegex(listing, r"已预约：8 KiB +剩余额度：8 KiB")
-        self.assertNotIn("@task_", listing)
+        self.assertNotIn("@" + self.state_of(task)["child"], listing)
         self.call("--kill", task)
         self.assertEqual(self.wait_phase(task, "DONE")["reason"], "user_cancel")
         self.assertTrue((self.root / "released-test").exists())
@@ -257,6 +257,9 @@ class StagingTests(StagingFixture):
         self.start_daemon()
         job = self.call(*self.args("limit"))
         self.wait_for(lambda: self.state_of(job).get("child"))
+        self.assertRegex(job, r"^[0-9]{4}_[0-9a-f]{8}$")
+        self.assertRegex(self.state_of(job)["child"], r"^[0-9]{4}_[0-9a-f]{8}$")
+        self.assertNotEqual(job, self.state_of(job)["child"])
         self.call("--no-device", "echo refused", code=75)
         (self.root / "pause-limit").unlink()
         self.wait_for(lambda: (self.root / "running-limit").exists())
@@ -521,7 +524,7 @@ with job.attach(job.manifest()['buffers']['input']) as weights:
             start_new_session=True,
         )
         self.processes.append(proc)
-        self.wait_for(lambda: list((self.state / "fifo").glob("task_*")))
+        self.wait_for(lambda: list((self.state / "fifo").glob("[0-9]???_????????")))
         os.write(master, b"first\nsecond\n")
         output = proc.communicate(timeout=9)[0]
         self.assertEqual(proc.returncode, 0, output)

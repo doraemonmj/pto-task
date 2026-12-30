@@ -131,14 +131,14 @@ stage_preload_order() {
     if [[ "$STAGING_LOOKAHEAD" == 0 ]]; then limit=$SCHEDULER_EMERGENCY_COUNT; fi
     for file in "${SCHEDULER_ORDERED_TASKS[@]:0:limit}"; do
         name=${file##*/}
-        [[ "$name" =~ ^(stage_)?task_[0-9]{8}_[0-9]{6}_[0-9]+$ ]] || continue
+        [[ "${name#stage_}" =~ ^${QUEUE_TASK_ID_PATTERN}$ ]] || continue
         printf '%s\n' "$name"
     done
 }
 
 stage_tick() {
-    if ! compgen -G "$PENDING_DIR/stage_task_*" >/dev/null &&
-       ! compgen -G "$STAGE_DIR/active/task_*" >/dev/null; then return 0; fi
+    if ! compgen -G "$PENDING_DIR/stage_*" >/dev/null &&
+       ! compgen -G "$STAGE_DIR/active/*" >/dev/null; then return 0; fi
     local -a flags=()
     local order=""
     if [[ -e "$MAINT_FILE" || "${1:-}" == paused ]]; then
@@ -376,7 +376,7 @@ update_in_use_set() {
     RUNNING_8_CARD_TASKS=0
     local rf dev d device_count
     local -a _devs
-    for rf in "$RUNNING_DIR"/task_*; do
+    for rf in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [ -f "$rf" ] || continue
         case "$rf" in *.env) continue;; esac
         dev=$(read_field DEVICE "$rf") || continue
@@ -582,9 +582,8 @@ signal_session() {
 # 进程的机器上那要十几秒（session_pids 上面已经栽过一次同样的跟头）。
 marked_pids() {
     local task_id="$1" f p out=""
-    # task_id 由 task-submit 生成，形如 task_<日期>_<pid><rand>。挡一手：空值或含
-    # 正则元字符的值会把下面的 grep 变成"匹配所有进程"，那是一场屠杀。
-    [[ "$task_id" =~ ^task_[0-9_]+$ ]] || return 0
+    # 只有完整任务 ID 或旧版数字标记才能参与进程匹配。
+    [[ "$task_id" =~ ^${QUEUE_TASK_ID_PATTERN}$ || "$task_id" =~ ^task_[0-9_]+$ ]] || return 0
     for f in $(grep -lsz -- "^TASKQUEUE_TASK_ID=${task_id}\$" /proc/[0-9]*/environ 2>/dev/null); do
         p="${f#/proc/}"
         p="${p%/environ}"
@@ -694,7 +693,7 @@ owner_alive() {
 }
 
 reconcile_running() {
-    for rf in "$RUNNING_DIR"/task_*; do
+    for rf in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [ -f "$rf" ] || continue
         [[ "$rf" == *.env ]] && continue
         local task_id tpid owner
@@ -1187,7 +1186,7 @@ load_scheduler() {
         echo "error: scheduler module directory is missing or unsafe: $scheduler_dir" >&2
         return 1
     fi
-    for path in "$caps_module" "$priority_module" "$scheduler_core" "$scheduler_module"; do
+    for path in "$caps_module" "$scheduler_dir/_task_ids.sh" "$priority_module" "$scheduler_core" "$scheduler_module"; do
         if [[ -L "$path" || ! -f "$path" ]]; then
             echo "error: unsupported SCHEDULER_MODE '$SCHEDULER_MODE'" >&2
             return 1
@@ -1203,7 +1202,7 @@ load_scheduler() {
             echo "error: scheduler module and its parent must be root-owned and not group/world-writable" >&2
             return 1
         fi
-        for path in "$caps_module" "$priority_module" "$scheduler_core" "$scheduler_module"; do
+        for path in "$caps_module" "$scheduler_dir/_task_ids.sh" "$priority_module" "$scheduler_core" "$scheduler_module"; do
             if [[ "$(stat -c %u "$path")" -ne 0 ||
                   $((8#$(stat -c %a "$path") & 8#022)) -ne 0 ]]; then
                 echo "error: scheduler module and its parent must be root-owned and not group/world-writable" >&2
@@ -1313,7 +1312,7 @@ cleanup() {
     # Kill setsid'd task process groups (read TASK_PID from running files)。
     # 只发 SIGTERM 不等：systemd 的 stop timeout 有限，宽限交给下次启动的 reconcile。
     # 除进程组外还按 marker 扫一遍，捞回自己 setsid 出去的后代（见 marked_pids）。
-    for task_file in "$RUNNING_DIR"/task_*; do
+    for task_file in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [ -f "$task_file" ] || continue
         case "$task_file" in *.env) continue;; esac
         local tpid task_id
@@ -1403,7 +1402,7 @@ reap_jobs() {
 # 仅靠 ${#JOB_PIDS[@]} 会漏算 reconciled tasks，重启后短时间内可能超出 MAX_CONCURRENT。
 count_running_tasks() {
     local n=0 rf
-    for rf in "$RUNNING_DIR"/task_*; do
+    for rf in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         case "$rf" in *.env) continue;; esac
         [ -f "$rf" ] && n=$((n+1))
     done
@@ -1423,7 +1422,7 @@ declare -A REAP_SEEN   # task_id -> 连续观察到 leader 已死的轮数
 # 随后 run_task 再用 exit=0 覆盖 done 记录，留下"PASS 却标记中断"的矛盾现场。
 reap_orphans() {
     local rf task_id tpid owner
-    for rf in "$RUNNING_DIR"/task_*; do
+    for rf in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [ -f "$rf" ] || continue
         case "$rf" in *.env) continue;; esac
         task_id=$(basename "$rf")
@@ -1461,7 +1460,7 @@ reap_orphans() {
 # 文件"不是合法中间态；仍留 60s 宽限以避开任何未预见的竞态。
 reap_orphan_envs() {
     local ef task_id mt now=""
-    for ef in "$RUNNING_DIR"/task_*.env; do
+    for ef in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}.env; do
         [ -f "$ef" ] || continue
         task_id=$(basename "$ef" .env)
         [ -f "$RUNNING_DIR/$task_id" ] && continue    # 状态文件在 → 任务正常，勿动
@@ -1477,7 +1476,7 @@ reap_orphan_envs() {
 # tasks must not wait for a scheduler opportunity to be canceled.
 process_client_losses() {
     local file task_id
-    for file in "$PENDING_DIR"/task_* "$RUNNING_DIR"/task_*; do
+    for file in "$PENDING_DIR"/{task_*,$QUEUE_SHORT_GLOB} "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [[ -f "$file" && ! -L "$file" && "$file" != *.env ]] || continue
         task_id=${file##*/}
         task_cancelled "$file" "$task_id" || true
@@ -1487,11 +1486,11 @@ process_client_losses() {
 process_kills() {
     local now
     now=$(date +%s)
-    for kill_file in "$KILL_DIR"/task_*; do
+    for kill_file in "$KILL_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [ -f "$kill_file" ] || continue
         local task_id
         task_id=${kill_file##*/}
-        if [[ ! "$task_id" =~ ^task_[0-9]{8}_[0-9]{6}_[0-9]+$ ]]; then
+        if [[ ! "$task_id" =~ ^${QUEUE_TASK_ID_PATTERN}$ ]]; then
             rm -f -- "$kill_file"
             continue
         fi
@@ -1667,7 +1666,7 @@ for pid in "${JOB_PIDS[@]}"; do
     fi
 done
 # Also SIGKILL setsid'd tasks that survived
-for task_file in "$RUNNING_DIR"/task_*; do
+for task_file in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
     [ -f "$task_file" ] || continue
     case "$task_file" in *.env) continue;; esac
     tpid=$(read_field TASK_PID "$task_file")

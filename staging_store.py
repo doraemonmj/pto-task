@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-ID = re.compile(r"task_[0-9]{8}_[0-9]{6}_[0-9]+")
+from task_ids import ID, archive_key
 
 # On-disk phases. WAIT_DATA, WAIT_DEVICE and RUNNING describe the child only.
 TRANSITIONS = {
@@ -107,7 +107,7 @@ class StageStore:
         self.jobs = self.root / "jobs"
 
     def inbox(self):
-        for path in self.pending.glob("stage_task_*"):
+        for path in self.pending.glob("stage_*"):
             job = path.name[6:]
             if ID.fullmatch(job):
                 yield job
@@ -164,7 +164,7 @@ class StageStore:
     def archive(self, task, suffix=""):
         if not ID.fullmatch(task):
             raise ValueError("invalid task ID for archive")
-        return self.state / "archive" / task[5:13] / (task + suffix)
+        return self.state / "archive" / archive_key(task) / (task + suffix)
 
     def locate(self, live, task, suffix=""):
         if live.exists() or not ID.fullmatch(task):
@@ -242,7 +242,7 @@ class StageStore:
 
     def load_visible(self, unreadable=None):
         names = set(self.inbox())
-        names.update(p.name for p in self.active.glob("task_*"))
+        names.update(p.name for p in self.active.glob("*") if ID.fullmatch(p.name))
         for job in sorted(names):
             try:
                 j = self.read_job(job)
@@ -315,7 +315,9 @@ class StageStore:
             folder.chmod(0o755)
         active = {}
         unreadable = set()
-        for path in self.active.glob("task_*"):
+        for path in self.active.iterdir():
+            if not ID.fullmatch(path.name):
+                continue
             try:
                 j = self.active_job(path.name)
                 active[path.name] = j

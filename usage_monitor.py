@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 # -I deliberately excludes the caller's Python path and user site packages.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import monitor
+from task_ids import RECORD
 from usage_report import config_value
 
 MAX_AGE_MS = 120000
@@ -295,7 +296,7 @@ def collect_done(db, directory, now):
     errors = set()
     known = dict(db.execute('SELECT name,fingerprint FROM done_files'))
     for path in directory.iterdir():
-        if not path.name.startswith('task_') or path.name.endswith('.env'):
+        if not RECORD.fullmatch(path.name):
             continue
         previous = known.pop(path.name, None)
         try:

@@ -2,22 +2,34 @@
 
 import hashlib
 import os
-import secrets
+from pathlib import Path
+import subprocess
 import sys
-import time
 
 import staging_worker as worker
 from staging_preload import admission_ranks
-from staging_store import atomic, clock, fields, marker, reserved_bytes, stamp
+from staging_store import ID, atomic, clock, fields, marker, reserved_bytes, stamp
 from submit_limits import load_policy
 
 
+def link_child(store, j):
+    child = j["child"]
+    atomic(store.children / child, j["id"])
+    # An interrupted publication is repaired by advance() under the same ID.
+    (store.pending / f".{child}.task.tmp").unlink(missing_ok=True)
+
+
 def allocate_child(store, j):
-    child = time.strftime("task_%Y%m%d_%H%M%S_") + str(secrets.randbits(96))
+    allocator = Path(__file__).resolve().parent / "schedulers/_task_ids.sh"
+    logs = store.logs or store.state.parent / "logs"
+    result = subprocess.run(["/bin/bash", allocator, store.state, logs], stdout=subprocess.PIPE, text=True)
+    child = result.stdout.strip()
+    if result.returncode or not ID.fullmatch(child):
+        raise OSError("cannot reserve a staged task ID")
     j["child"] = child
     j["events"]["WAIT_DATA"] = clock()
     store.save(j)
-    atomic(store.children / child, j["id"])
+    link_child(store, j)
 
 
 def publish(store, j):
@@ -266,7 +278,6 @@ def admit(store, j, budget, mode, wait_reason):
 
 
 def advance(store, j, *, budget, mode, grace, cleanup_grace, wait_reason):
-    job = j["id"]
     if j["phase"] == "DONE":
         store.finish(j)
         return
@@ -276,7 +287,7 @@ def advance(store, j, *, budget, mode, grace, cleanup_grace, wait_reason):
     # The daemon may have stopped between persisting the assigned child ID
     # and writing its reverse lookup. Repair it before any device publication.
     if j["child"] and not (store.children / j["child"]).exists():
-        atomic(store.children / j["child"], job)
+        link_child(store, j)
     if j["phase"] == "WAIT_MEMORY":
         admit(store, j, budget, mode, wait_reason)
         if "reason" not in j:
