@@ -984,6 +984,8 @@ run_task() {
         fi
     fi
 
+    # A later config reload must not change the deadline shown for a live task.
+    printf 'EFFECTIVE_MAX_TIME=%s\n' "$effective_max_time" >> "$RUNNING_DIR/$task_id"
     if [[ -f "$STAGE_DIR/children/$task_id" ]]; then
         printf 'STAGE_MAX_TIME=%s\n' "$effective_max_time" >> "$RUNNING_DIR/$task_id"
     fi

@@ -71,8 +71,9 @@ class TaskIds(QueueFixture):
         pending = self.state / "pending" / task
         self.assertTrue(pending.is_file())
         self.assertEqual(self.cli("--find", "identify-this-command"), task)
-        row = next(line for line in self.cli("--list").splitlines() if task in line)
-        self.assertIn("echo identify-this-command", row)
+        rows = self.cli("--list").splitlines()
+        index = next(i for i, row in enumerate(rows) if task in row)
+        self.assertIn("└─ echo identify-this-command", rows[index + 1])
         for bad in (task[:4] + "_" + task[4:], task[4:], task[:-1], task + ".env", "../" + task):
             self.assertIsNone(ID.fullmatch(bad))
             self.cli("--kill", bad, code=1)

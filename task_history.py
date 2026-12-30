@@ -23,7 +23,7 @@ from task_ids import ID, RECORD, archive_key
 DAY = re.compile(r"[0-9]{8}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])")
 
 
-def recent(store):
+def recent_paths(store):
     """Bound auxiliary space to 20 rows. Never expand the directory into argv."""
     children = store.children.is_dir()
 
@@ -49,7 +49,11 @@ def recent(store):
                         continue
 
     for _, name in heapq.nlargest(20, rows()):
-        path = Path(name)
+        yield Path(name)
+
+
+def recent(store):
+    for path in recent_paths(store):
         if path.parent == store.done:
             print(path)
         else:

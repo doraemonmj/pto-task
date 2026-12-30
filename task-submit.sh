@@ -278,7 +278,7 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
   时长不超过 30 秒的任务。采样仅供参考，不参与调度和权威卡时统计。
 
 管理:
-  task-submit --list                           查看调度、父子任务内存预算、提交限制、日志清理及队列
+  task-submit --list [--all]                   查看队列、前 5 个排队原因和最近 3 条完成记录，--all 展开队列和最近 20 条
   账号被禁止提交或超过提交频率、任务数量上限时返回 75，不入队。默认合计排队和运行中的任务。
   task-submit --emergency [list]               查看紧急队列授权（默认无人，仅限紧急情况）
   sudo task-submit --emergency grant <user> [--minutes N]  最高优先级，默认 5 分钟，最多 720 分钟（12 小时）
@@ -2354,96 +2354,6 @@ maintenance_cmd() {
     esac
 }
 
-# Read each public task record once for --list. The pending owner always
-# comes from stat, never from fields supplied by the submitting client.
-read_list_record() {
-    local file=$1 line
-    local -n result=$2
-    result=()
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        case "$line" in
-            SUBMIT_USER=*|COMMAND=*|DEVICE=*|START_TIME=*|FINISH_TIME=*|EXIT_CODE=*)
-                result["${line%%=*}"]=${line#*=} ;;
-        esac
-    done 2>/dev/null < "$file"
-}
-
-# 格式化时间差
-format_age() {
-    local -n formatted=$1
-    local file="$2" mtime="${3:-}" now
-    formatted=""
-    printf -v now '%(%s)T' -1
-    [[ -n "$mtime" ]] || mtime=$(stat -c %Y "$file" 2>/dev/null) || return
-    local diff=$((now - mtime))
-    if [[ $diff -lt 60 ]]; then
-        formatted="${diff}s"
-    elif [[ $diff -lt 3600 ]]; then
-        formatted="$((diff / 60))m"
-    elif [[ $diff -lt 86400 ]]; then
-        formatted="$((diff / 3600))h"
-    else
-        formatted="$((diff / 86400))d"
-    fi
-}
-
-# 从 COMMAND 中去掉 npu-lock 包装，还原用户原始命令
-strip_npu_lock() {
-    local -n command_text=$1
-    [[ "$command_text" == npu-lock\ * ]] || return 0
-    # 去掉 npu-lock N -c "..." 包装
-    if [[ "$command_text" =~ ^npu-lock\ [0-9,]+\ -c\ \"(.*)\"$ ]]; then
-        command_text=${BASH_REMATCH[1]}
-    # 去掉 npu-lock N -- bash -c "..." 包装（旧格式）
-    elif [[ "$command_text" =~ ^npu-lock\ [0-9,]+\ --\ bash\ -c\ \"(.*)\"$ ]]; then
-        command_text=${BASH_REMATCH[1]}
-    # 去掉 npu-lock N -- ... 包装（旧格式，无 bash -c）
-    elif [[ "$command_text" =~ ^npu-lock\ [0-9,]+\ --\ (.+)$ ]]; then
-        command_text=${BASH_REMATCH[1]}
-    fi
-}
-
-# 设备占用总览：锁文件由 npu-lock 以 666 权限维护，普通用户无需读取
-# 他人的私有任务元数据，也能准确看到队列当前锁定的卡及其提交用户。
-show_device_occupancy() {
-    local total d p u lf
-    total=$(ls -1 /dev/davinci[0-9]* 2>/dev/null | wc -l)
-    [[ "$total" =~ ^[0-9]+$ ]] || total=0
-
-    local -A held by_user
-    local occupied=0
-    for ((d = 0; d < total; d++)); do
-        lf="$STATE_DIR/locks/npu_device_${d}.lock"
-        [[ -f "$lf" ]] || continue
-        p=$(grep -oP 'pid=\K[0-9]+' "$lf" 2>/dev/null)
-        # /proc is traversable to all users; unlike kill -0 it does not report
-        # EPERM for a live task owned by another submitter.
-        [[ -n "$p" && -d "/proc/$p" ]] || continue
-        u=$(grep -oP 'user=\K[^ ]+' "$lf" 2>/dev/null)
-        held[$d]="${u:-?}"
-        occupied=$((occupied + 1))
-    done
-
-    echo "${C_BOLD}=== 设备占用 (${occupied}/${total}) ===${C_RESET}"
-    if [[ $occupied -eq 0 ]]; then
-        echo "  ${C_GREEN}全部空闲${C_RESET}"
-    else
-        for d in "${!held[@]}"; do
-            by_user[${held[$d]}]+="$d "
-        done
-        local user cards free=""
-        for user in "${!by_user[@]}"; do
-            cards=$(printf '%s\n' ${by_user[$user]} | sort -n | paste -sd, -)
-            echo "  ${C_RED}占用${C_RESET} [$cards] → $user"
-        done
-        for ((d = 0; d < total; d++)); do
-            [[ -z "${held[$d]:-}" ]] && free+="$d,"
-        done
-        echo "  ${C_GREEN}空闲${C_RESET} [${free%,}]"
-    fi
-    echo ""
-}
-
 # --- 优先队列 ---------------------------------------------------------------
 
 format_remaining() {
@@ -2740,194 +2650,42 @@ show_queue_config() {
     echo
 }
 
-# 列出任务（增强版）
-list_tasks() {
-    local has_any=false dir
-    local -A task_fields=()
+# Keep policy ordering in the scheduler. Send only filenames over stdin to
+# avoid argv limits and keep commands out of process arguments.
+list_tasks() (
+    set -o pipefail
+    local dir python width=${COLUMNS:-} all=0 ordered=1
+    case "$*" in
+        "") ;;
+        --all) all=1 ;;
+        *) echo "用法: task-submit --list [--all]" >&2; return 1 ;;
+    esac
     for dir in "$PENDING_DIR" "$RUNNING_DIR" "$DONE_DIR"; do
         if [[ ! -d "$dir" || ! -r "$dir" || ! -x "$dir" ]]; then
             echo "警告: 无法读取 $dir，任务列表可能不完整。请核对 STATE_DIR 和目录权限。" >&2
         fi
     done
-
-    local -a stage_rows=()
-    mapfile -t stage_rows < <(stage_cli list --budget="${MEMORY_BUDGET:-0}")
-    show_queue_config "${stage_rows[0]:-内存预算：读取失败}"
-    show_device_occupancy
-
-    # 维护模式横幅
-    if [[ -f "$MAINT_FILE" ]]; then
-        local reason
-        reason=$(head -1 "$MAINT_FILE" 2>/dev/null)
-        echo "${C_RED}${C_BOLD}*** 维护模式 — 任务提交与调度已暂停 ***${C_RESET}"
-        [[ -n "$reason" ]] && echo "${C_DIM}    原因: $reason${C_RESET}"
-        echo ""
+    python=$(client_python queue_list.py) || return 1
+    if [[ -t 1 && -z "$width" ]]; then
+        read -r _ width < <(stty size 2>/dev/null) || width=""
     fi
-
-    show_priority_banner
-    local -A child_phases=()
-    if (( ${#stage_rows[@]} > 1 )); then
-        local row
-        for row in "${stage_rows[@]:1}"; do
-            if [[ "$row" =~ ^@${QUEUE_TASK_ID_PATTERN}[[:space:]](STARTING|RUNNING)$ ]]; then
-                child_phases["${BASH_REMATCH[1]}"]=${BASH_REMATCH[2]}
-                continue
-            fi
-            if [[ "$has_any" == false ]]; then
-                echo "=== Memory ==="
-                has_any=true
-            fi
-            printf '%s\n' "$row"
-        done
-    fi
-
-    # Pending
-    local pending_files=() priority_count=0 index f priority_tag
     local PRIORITY_AGING_SECONDS="${PRIORITY_AGING_SECONDS:-1800}"
-    echo "${C_BOLD}=== Pending ===${C_RESET}"
-    if declare -F scheduler_order_pending_tasks >/dev/null && scheduler_order_pending_tasks :; then
-        pending_files=("${SCHEDULER_ORDERED_TASKS[@]}")
-        priority_count=$SCHEDULER_PRIORITY_COUNT
-    else
-        pending_files=("$PENDING_DIR"/{task_*,$QUEUE_SHORT_GLOB})
-        echo "  优先队列顺序暂不可用"
+    if ! declare -F scheduler_order_pending_tasks >/dev/null || ! scheduler_order_pending_tasks :; then
+        ordered=0
+        SCHEDULER_ORDERED_TASKS=("$PENDING_DIR"/{task_*,$QUEUE_SHORT_GLOB})
+        SCHEDULER_EMERGENCY_COUNT=0 SCHEDULER_BOOST_COUNT=0 SCHEDULER_PRIORITY_COUNT=0
     fi
-    if (( ${#pending_files[@]} )); then
-        for index in "${!pending_files[@]}"; do
-            f=${pending_files[index]}
-            [[ -f "$f" && "$f" != *.env ]] || continue
-            priority_tag=""
-            if (( index < SCHEDULER_EMERGENCY_COUNT )); then
-                priority_tag="[紧急 #$((index + 1))] "
-            elif (( index < priority_count )); then
-                priority_tag="[优先 #$((index + 1 - SCHEDULER_EMERGENCY_COUNT))] "
-                if (( index < SCHEDULER_EMERGENCY_COUNT + SCHEDULER_BOOST_COUNT )); then
-                    priority_tag+="[应急置顶] "
-                fi
-            fi
-            local tid submit_user cmd dev age metadata
-            tid=${f##*/}
-            metadata=$(stat -c '%Y %U' -- "$f" 2>/dev/null) || continue
-            submit_user=${metadata#* }
-            read_list_record "$f" task_fields || [[ -f "$f" ]] || continue
-            has_any=true
-            cmd=${task_fields[COMMAND]:-}
-            strip_npu_lock cmd
-            dev=${task_fields[DEVICE]:-}
-            format_age age "$f" "${metadata%% *}"
-            if [[ -f "$STAGE_DIR/children/$tid" ]]; then
-                cmd="[WAIT_DEVICE parent=$(cat "$STAGE_DIR/children/$tid")] $cmd"
-            fi
-            local dev_tag=""
-            [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
-            [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_CYAN}%-12s${C_RESET} %4s  %s[user=%s] %s%s\n" "$tid" "$age" "$priority_tag" "$submit_user" "$dev_tag" "$cmd"
-        done
-        echo ""
-    fi
-
-    # Running
-    local running_files=("$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB})
-    echo "${C_BOLD}=== Running ===${C_RESET}"
-    if (( ${#running_files[@]} )); then
-        for f in "${running_files[@]}"; do
-            [[ -f "$f" ]] || continue
-            [[ "$f" == *.env ]] && continue
-            local tid submit_user cmd dev age
-            tid=${f##*/}
-            read_list_record "$f" task_fields || [[ -f "$f" ]] || continue
-            has_any=true
-            submit_user=${task_fields[SUBMIT_USER]:-}
-            cmd=${task_fields[COMMAND]:-}
-            strip_npu_lock cmd
-            dev=${task_fields[DEVICE]:-}
-            format_age age "$f"
-            if [[ -f "$STAGE_DIR/children/$tid" ]]; then
-                local parent phase
-                parent=$(cat "$STAGE_DIR/children/$tid")
-                phase=${child_phases[$tid]:-STARTING}
-                cmd="[$phase parent=$parent] $cmd"
-            fi
-            local dev_tag=""
-            [[ -n "$dev" ]] && dev_tag="${C_BOLD}[NPU:${dev}]${C_RESET} "
-            [[ ${#cmd} -gt 80 ]] && cmd="${cmd:0:77}..."
-            printf "  ${C_YELLOW}%-12s${C_RESET} %4s  [user=%s] %s%s\n" "$tid" "$age" "${submit_user:-未知}" "$dev_tag" "$cmd"
-            if [[ -f "$STATE_DIR/usage/tasks/$tid.json" ]]; then
-                printf '    '
-                python3 -I "$SCRIPT_DIR/device_usage.py" read "$STATE_DIR" "$tid" || true
-            fi
-        done
-        echo ""
-    fi
-
-    # Done (最近 20 个)
-    local done_files
-    done_files=$(stage_cli recent) || return 1
-    echo "${C_BOLD}=== Done (recent 20) ===${C_RESET}"
-    if [[ -n "$done_files" ]]; then
-        local tid submit_user exit_code start_time finish_time reason cmd tag
-        while IFS= read -r f; do
-            tag=""
-            if [[ "$f" == stage$'\t'* ]]; then
-                IFS=$'\t' read -r _ tid submit_user exit_code start_time finish_time reason cmd <<< "$f"
-                f="$STAGE_DIR/history/$tid"
-                tag="[父任务] "
-                [[ "$reason" == "-" ]] || tag+="[$reason] "
-                [[ "$start_time" != "-" && "$finish_time" != "-" ]] || start_time=""
-            elif [[ -f "$f" ]]; then
-                tid=${f##*/}
-                read_list_record "$f" task_fields || continue
-                submit_user=${task_fields[SUBMIT_USER]:-}
-                exit_code=${task_fields[EXIT_CODE]:-}
-                cmd=${task_fields[COMMAND]:-}
-                start_time=${task_fields[START_TIME]:-}
-                finish_time=${task_fields[FINISH_TIME]:-}
-            else
-                continue
-            fi
-            has_any=true
-            strip_npu_lock cmd
-            # printf measures the em dash in bytes. Pad it to seven display columns.
-            local duration="      —"
-            if [[ -n "$start_time" && -n "$finish_time" ]]; then
-                local t0 t1
-                t0=$(date -d "$start_time" +%s 2>/dev/null)
-                t1=$(date -d "$finish_time" +%s 2>/dev/null)
-                if [[ -n "$t0" && -n "$t1" ]] && (( t1 >= t0 )); then
-                    local diff=$((t1 - t0))
-                    if [[ $diff -lt 60 ]]; then
-                        duration="${diff}s"
-                    elif [[ $diff -lt 3600 ]]; then
-                        duration="$((diff / 60))m$((diff % 60))s"
-                    else
-                        duration="$((diff / 3600))h$((diff % 3600 / 60))m"
-                    fi
-                fi
-            fi
-            local age
-            format_age age "$f"
-            if (( ${#cmd} > 80 )); then
-                if [[ -n "$tag" ]]; then
-                    cmd="${cmd:0:38}...${cmd: -39}"
-                else
-                    cmd="${cmd:0:77}..."
-                fi
-            fi
-            local status_color="$C_GREEN"
-            local status_text="ok"
-            if [[ "$exit_code" != "0" ]]; then
-                status_color="$C_RED"
-                status_text="exit=$exit_code"
-            fi
-            printf "  %-12s %4s  ${C_DIM}%7s${C_RESET}  ${status_color}%-10s${C_RESET} [user=%s] %s%s\n" "$tid" "$age" "$duration" "$status_text" "${submit_user:-未知}" "$tag" "$cmd"
-        done <<< "$done_files"
-        echo ""
-    fi
-
-    if [[ "$has_any" == "false" ]]; then
-        echo "${C_DIM}(无任务)${C_RESET}"
-    fi
-}
+    printf '%s\0' "${SCHEDULER_ORDERED_TASKS[@]##*/}" |
+        "$python" -I -B "$SCRIPT_DIR/queue_list.py" "$STATE_DIR" "${MEMORY_BUDGET:-0}" "$width" \
+            "$all" "$ordered" "$SCHEDULER_EMERGENCY_COUNT" "$SCHEDULER_BOOST_COUNT" "$SCHEDULER_PRIORITY_COUNT" |
+        {
+            local memory
+            IFS= read -r memory || return 1
+            cat || return 1
+            show_priority_banner
+            show_queue_config "$memory"
+        }
+)
 
 # Route either ID through the parent lifecycle, including before device enqueue.
 case "${1:-}" in
@@ -3004,7 +2762,8 @@ case "${1:-}" in
         exec "$python" -I -B "$SCRIPT_DIR/queue_wait.py" "$STATE_DIR" "$2"
         ;;
     --list)
-        list_tasks
+        shift
+        list_tasks "$@"
         ;;
     --clean)
         # 前置选项循环遇到 --clean 即 break，故这里再解析尾随的 --days，使

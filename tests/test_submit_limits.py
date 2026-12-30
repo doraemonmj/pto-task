@@ -382,4 +382,4 @@ max_pending = 0
             self.assertIn("配置无效", self.cli("true", code=1).stderr)
             self.assertEqual(list(self.pending.iterdir()), [])
         self.assertIn("提交限制 │ 配置异常", self.cli("--list").stdout)
-        self.assertIn("Pending", self.cli("--list").stdout)
+        self.assertIn("排队中", self.cli("--list").stdout)

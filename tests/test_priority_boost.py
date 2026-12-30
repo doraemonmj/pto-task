@@ -58,7 +58,7 @@ class BoostTests(QueueFixture):
         self.assertIn("紧急队列", self.cli("--priority", "list"))
         new = self.tasks(1)[0]
         listing = self.cli("--list")
-        self.assertEqual([line.split()[0] for line in listing.splitlines() if "[紧急 #" in line], [old, new])
+        self.assertEqual([line.split()[1] for line in listing.splitlines() if "[紧急 #" in line], [old, new])
         self.assertIn("[紧急 #1]", listing)
         snapshot = self.emergency.read_bytes()
         self.cli("--emergency", "grant", "root", "--minutes", "30", ok=False)
@@ -220,7 +220,7 @@ class BoostTests(QueueFixture):
         self.cli("--priority", "boost", b, a)
         self.assertEqual(first[0], self.ledger.read_text().splitlines()[-1])
         listing = self.cli("--list")
-        self.assertEqual([r.split()[0] for r in listing.splitlines() if "[应急置顶]" in r], [b, a, c])
+        self.assertEqual([r.split()[1] for r in listing.splitlines() if "[应急置顶]" in r], [b, a, c])
         self.assertIn(f"置顶 #1  {b}", self.cli("--priority", "list"))
         self.cli("--priority", "unboost", b, c)
         self.assertIn(f"置顶 #1  {a}", self.cli("--priority", "list"))

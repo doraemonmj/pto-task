@@ -450,7 +450,7 @@ with job.attach(job.manifest()['buffers']['input']) as weights:
         first = self.call("--device", "0", "test ! -e running-delayed && touch regular-first")
         (self.root / "pause-delayed").unlink()
         self.wait_phase(job, "HOLDING")
-        pending = self.call("--list").split("=== Pending ===")[1].split("=== Running")[0]
+        pending = self.call("--list").split("\n排队中\n")[1].split("\n预加载\n")[0]
         self.assertLess(pending.index(first), pending.index(child))
         (self.root / "hold-busy").unlink()
         self.wait_phase(busy, "DONE")
@@ -606,7 +606,7 @@ with job.attach(job.manifest()['buffers']['input']) as weights:
         self.assertEqual(result["child"], child)
         self.assertIn(job, self.call("--status", child))
         self.assertIn(child, self.call("--status", job))
-        done = self.call("--list").split("=== Done (recent 20) ===")[1]
+        done = self.call("--list").split("\n最近完成\n")[1].split("\n\n")[0]
         self.assertEqual(done.count(job), 1)
         self.assertNotIn(child, done)
         self.assertEqual(done.count("[父任务]"), 1)
