@@ -837,3 +837,16 @@ If a shared host has a canonical skills directory, keep the skill there and link
 the assistant-specific entries to it instead. Installation does not overwrite an
 existing skill or edit user-specific assistant configuration. Assistants without
 a skill discovery mechanism can read `SKILL.md` directly.
+
+## Parallel local regression tests
+
+From a Git checkout, run `python3 -B tests/run_local.py -j 5` as an ordinary
+user. Use `-j 1` for serial execution. The runner copies tracked working files
+into private temporary trees, including local edits and staged additions.
+Stage new source and test files before running it. Ignored runtime data stays
+in place. Each failure prints its output and makes the overall command fail.
+
+Independent Python suites and staging cases run in parallel. The shell scripts
+run sequentially in one worker because several use identical task IDs and
+process cleanup checks the host's process table. Run one instance per host.
+This local runner leaves the automatic update verification procedure intact.
