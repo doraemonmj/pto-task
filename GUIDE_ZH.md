@@ -17,6 +17,15 @@ PID、进程启动时间和主机启动标识；客户端被强杀、变为僵�
 
 ## 管理员部署
 
+**先本地验证，再通过 PR 合入 `pypto-tools/npu-taskqueue` 的 `main`。所有服务器只部署主仓主线版本。**
+合入本身不代表要部署。首次安装、手动升级、热修复、自动更新和回退都遵守这条约定。
+
+1. 部署前按 [README 的命令](README.md#install-and-update) 从主仓获取干净的主线副本，记录完整提交 SHA。同一批机器使用同一 SHA，途中主线有新提交留到下一批。
+2. 离线传输从该副本执行 `git bundle create ../queue.bundle refs/heads/main`，目标机执行
+   `git clone --branch main queue.bundle queue-release`。进入目录核对 `git rev-parse HEAD` 与记录一致，且 `git status --porcelain` 输出为空。禁止部署开发分支、PR head、个人 fork 或临时补丁。回退使用此前验证过的主线提交。
+3. 引入短 ID 前先让资源守护和巡检兼容新旧 ID。每台激活后核对 `task-submit --version` 与
+   `task-submit --monitor --json` 最新快照中的 `producer.version`，两者都应等于目标 SHA。若不一致，先排查再继续下一台。
+
 普通监控账号可用 `task-submit --monitor --json` 或 `pto-task --monitor --json`
 读取整机、所有提交用户的资源摘要，无需 sudo。占用与预留分别表达；过期、离线和
 权限失败会明确标记，不能当成全部空闲。查询不受当前项目或设备池环境变量影响。
@@ -125,7 +134,9 @@ POOL_AWARE_RESERVATION_MIN_DEVICES=2
 自动升级会保留已启用的设置。
 
 开启后，定时器每天北京时间 03:37 检查一次，随机延迟最多 20 分钟。
-每次检查都拉取配置分支（默认 `main`）的最新提交，并从同一提交读取
+在 `config/repo-auto-update.env` 中保持 `REPO_AUTO_UPDATE_REPOSITORY` 指向主仓，
+`REPO_AUTO_UPDATE_BRANCH=main`。多机统一发布时使用下文的固定主线版本。
+每次检查都拉取主线的最新提交，并从同一提交读取
 `update/rollout.json`。主仓清单默认将 `enabled` 设为 `false`，已开启定时检查的
 服务器也会跳过部署。维护者将 `enabled` 设为 `true` 后，只有已开启定时检查的
 服务器会自动更新。默认清单中 `track_branch` 为 `true`，`target` 为空。

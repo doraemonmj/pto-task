@@ -7,6 +7,32 @@ existing users, and `pto-task` is the pypto-tools entry point.
 
 ## Install and update
 
+**Merge first. Deploy only from `pypto-tools/npu-taskqueue:main`.** Test locally
+and merge through a PR. A merge alone does not request a deployment. When a
+rollout is requested, prepare one clean checkout from the canonical repository
+and record the full revision for the entire batch.
+
+```bash
+set -eu
+git clone --single-branch --branch main https://github.com/pypto-tools/npu-taskqueue.git queue-release
+cd queue-release
+revision=$(git rev-parse refs/remotes/origin/main)
+git switch --detach "$revision"
+test -z "$(git status --porcelain)"
+echo "$revision"
+```
+
+Use that same revision for every host, including offline installs. For offline
+transfer, create a Git bundle from the freshly cloned `refs/heads/main`, clone
+the bundle on each host and verify `git rev-parse HEAD` and a clean tree before
+installation. Never ship a PR head, fork build or locally patched tree. For a
+rollback, select a previously verified mainline revision. When introducing
+short IDs, upgrade resource guards and other ID consumers first.
+
+After activation, compare `task-submit --version` and `producer.version` from
+a fresh `task-submit --monitor --json` snapshot with the recorded revision.
+Resolve any mismatch before proceeding to the next host.
+
 ```bash
 # First install or manual update: install, activate, and verify everything.
 sudo bash deploy.sh
@@ -751,7 +777,10 @@ Repeat the flag on manual upgrades to keep polling enabled. Running
 the timer. Scheduled upgrades preserve the host's opt-in.
 
 The timer checks daily at 03:37 `Asia/Shanghai` with up to 20 minutes of
-random delay. Each check fetches the configured branch (default `main`) and
+random delay. Keep `REPO_AUTO_UPDATE_REPOSITORY` and `REPO_AUTO_UPDATE_BRANCH`
+in `config/repo-auto-update.env` pointed at the canonical repository and `main`.
+Use a fixed mainline target for a coordinated multi-host rollout.
+Each check fetches the configured branch and
 reads `update/rollout.json` from that snapshot. The shipped manifest sets
 `enabled` to `false`, so even hosts with polling enabled skip deployment.
 To resume rollout on those hosts, maintainers set `enabled` to `true`.
