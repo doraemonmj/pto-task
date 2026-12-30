@@ -13,7 +13,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from staging_store import ID as TASK_ID, StageStore
+from staging_store import ID as TASK_ID, StageStore, fields
 
 SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
@@ -102,7 +102,7 @@ def check_access(uid, base, users):
     return limits
 
 
-def owned_records(directory, uid):
+def owned_records(directory, uid, *, running=False):
     with os.scandir(directory) as files:
         for entry in files:
             if not TASK_ID.fullmatch(entry.name.removeprefix("stage_")):
@@ -111,7 +111,20 @@ def owned_records(directory, uid):
                 info = entry.stat(follow_symlinks=False)
             except FileNotFoundError:  # claimed or cancelled during the scan
                 continue
-            if info.st_uid == uid and stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            owner = info.st_uid
+            # The root daemon replaces a claimed task with a verified snapshot.
+            # Pending and legacy user-owned files still count by actual owner.
+            if running and owner == 0 and not info.st_mode & 0o022:
+                from task_identity import parse_uid
+                try:
+                    saved = parse_uid(fields(Path(entry.path), owner).get("SUBMIT_UID"))
+                except FileNotFoundError:
+                    continue
+                if saved is not None:
+                    owner = saved
+            if owner == uid:
                 yield entry.name
 
 
@@ -125,7 +138,7 @@ def count_submissions(state, uid, include_running):
         if store.counts_pending(name)
     }
     if include_running:
-        for task in owned_records(store.running, uid):
+        for task in owned_records(store.running, uid, running=True):
             # Completion is published just before the supervisor removes running/.
             if not TASK_ID.fullmatch(task) or (store.done / task).exists():
                 continue

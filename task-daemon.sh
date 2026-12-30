@@ -165,6 +165,7 @@ IFS= read -r HOST_BOOT_ID < /proc/sys/kernel/random/boot_id || exit 1
 parse_task_file() {
     local file="$1"
     SUBMIT_USER=""
+    SUBMIT_UID=""
     SUBMIT_TIME=""
     WORK_DIR=""
     COMMAND=""
@@ -188,6 +189,7 @@ parse_task_file() {
     while IFS='=' read -r key value; do
         case "$key" in
             SUBMIT_USER) SUBMIT_USER="$value" ;;
+            SUBMIT_UID) SUBMIT_UID="$value" ;;
             SUBMIT_TIME) SUBMIT_TIME="$value" ;;
             WORK_DIR)    WORK_DIR="$value" ;;
             COMMAND)     COMMAND="$value" ;;
@@ -305,6 +307,7 @@ write_reject() {
     local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
     cat > "$result_file" <<EOF || return 1
 SUBMIT_USER=$SUBMIT_USER
+SUBMIT_UID=$SUBMIT_UID
 SUBMIT_TIME=$SUBMIT_TIME
 COMMAND=$COMMAND
 DEVICE=$DEVICE
@@ -635,10 +638,15 @@ finalize_interrupted() {
         rm -f "$rf" "$RUNNING_DIR/${task_id}.env" "$FIFO_DIR/$task_id" "$LOGS_DIR/${task_id}.sh"
         return
     fi
-    local submit_user submit_time command device start_time request_raw request_origin
+    local submit_user submit_uid submit_time command device start_time request_raw request_origin
     local sequence_source policy_conf policy_whitelist policy_blacklist policy_ignore_whitelist policy_env_pool
     local global_pool global_pool_source
     submit_user=$(read_field SUBMIT_USER "$rf" || true)
+    # A restart can interrupt the claim before the verified snapshot exists.
+    submit_uid=""
+    if [[ $(stat -c %u -- "$rf" 2>/dev/null) == "$EUID" ]]; then
+        submit_uid=$(read_field SUBMIT_UID "$rf" || true)
+    fi
     submit_time=$(read_field SUBMIT_TIME "$rf" || true)
     command=$(read_field COMMAND "$rf" || true)
     device=$(read_field DEVICE "$rf" || true)
@@ -655,6 +663,7 @@ finalize_interrupted() {
     global_pool_source=$(read_field DEVICE_GLOBAL_POOL_SOURCE "$rf" || true)
     cat > "$result_file" <<EOF || return 1
 SUBMIT_USER=$submit_user
+SUBMIT_UID=$submit_uid
 SUBMIT_TIME=$submit_time
 COMMAND=$command
 DEVICE=$device
@@ -720,6 +729,7 @@ publish_finished_task() {
     local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
     cat > "$result_file" <<EOF || return 1
 SUBMIT_USER=$SUBMIT_USER
+SUBMIT_UID=$SUBMIT_UID
 SUBMIT_TIME=$SUBMIT_TIME
 COMMAND=$COMMAND
 DEVICE=$DEVICE
@@ -1187,9 +1197,14 @@ start_pending_task() {
             fi
         done
     fi
-    # Older clients may create task metadata with mode 600. Normalize it so
-    # every queue user can continue to inspect running tasks.
-    chmod 644 "$RUNNING_DIR/$task_id" 2>/dev/null || log "warning: cannot normalize permissions for $task_id"
+    # Check owner-based policy on the original inode, then seal a new
+    # daemon-owned record containing the verified UID and resolved devices.
+    if ! /usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_identity.py" freeze "$claimed" "$pending_dev" 2>&4; then
+        parse_task_file /dev/null
+        rm -f -- "$PENDING_DIR/$task_id.env" "$RUNNING_DIR/$task_id.env"
+        write_reject "$task_id" "error: invalid submitter identity or task metadata"
+        return 1
+    fi
 
     if task_cancelled "$RUNNING_DIR/$task_id" "$task_id"; then
         parse_task_file "$RUNNING_DIR/$task_id"
@@ -1197,9 +1212,8 @@ start_pending_task() {
         return 1
     fi
 
-    # Resolve DEVICE only after the sticky-directory claim succeeds.
+    # Count the assignment only after the identity check succeeds.
     if [[ -n "$pending_dev" && "$pending_dev" != "none" ]]; then
-        sed -i "s/^DEVICE=.*/DEVICE=$pending_dev/" "$RUNNING_DIR/$task_id"
         IN_USE_SET="$IN_USE_SET$pending_dev,"
     fi
 

@@ -118,7 +118,7 @@ class QueueTests(QueueFixture):
         app = self.app = self.root / "private/app"
         app.mkdir(parents=True)
         shutil.copytree(REPO / "schedulers", app / "schedulers")
-        for script in ("task-daemon.sh", "daemon_log.py", "npu_lock.sh", "monitor.py"):
+        for script in ("task-daemon.sh", "daemon_log.py", "npu_lock.sh", "monitor.py", "task_ids.py", "task_identity.py"):
             shutil.copy(REPO / script, app)
         # Replace only the hardware and root identity in the private copy.
         # This test process stays unprivileged. The shipped program has no test mode.
