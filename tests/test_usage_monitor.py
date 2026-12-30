@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import usage_monitor as usage
+import usage_report
 
 
 class UsageFixture(unittest.TestCase):
@@ -43,6 +44,85 @@ class UsageFixture(unittest.TestCase):
 
 
 class UsageMonitorTest(UsageFixture):
+    def test_bad_archive_row_does_not_hide_later_tasks_or_suppress_retry(self):
+        old = usage_report.database(self.state / 'usage-report/usage.sqlite3')
+        self.addCleanup(old.close)
+        old.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?)', [
+            ('task_bad', 'alice', self.now - 60, self.now, 'auto:2', 0),
+            ('task_good', 'bob', self.now - 60, self.now, '0,1', 0),
+        ])
+        old.commit()
+        for offset in (0, 30):
+            _, errors = usage.collect(self.db, self.state, self.live(count=0), self.now + offset)
+            self.assertEqual(errors, {'archive_unreadable'})
+            self.assertEqual(self.db.execute('SELECT task_id,cards FROM tasks').fetchall(),
+                             [('task_good', 2)])
+        old.execute("UPDATE tasks SET devices='2,3' WHERE task_id='task_bad'")
+        old.commit()
+        _, errors = usage.collect(self.db, self.state, self.live(count=0), self.now + 60)
+        self.assertEqual(errors, set())
+        self.assertEqual(self.db.execute('SELECT sum(cards) FROM tasks').fetchone()[0], 4)
+
+    def test_corrupt_archive_timestamp_is_not_an_immediate_failure(self):
+        old = usage_report.database(self.state / 'usage-report/usage.sqlite3')
+        self.addCleanup(old.close)
+        old.execute("INSERT INTO tasks VALUES ('task_bad','alice','broken','broken','autp',1)")
+        old.commit()
+        _, errors = usage.collect(self.db, self.state, self.live(count=0), self.now)
+        self.assertEqual(errors, {'archive_unreadable'})
+        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0], 0)
+
+    def test_partial_accounting_survives_hourly_database_and_cleanup(self):
+        old = usage_report.database(self.state / 'usage-report/usage.sqlite3')
+        self.addCleanup(old.close)
+        for name, device, code in [('cpu', 'none', 0), ('typo', 'autp', 1), ('prefix', 'autoo', 1)]:
+            path = self.state / 'done' / ('task_' + name)
+            path.write_text(f'SUBMIT_USER=alice\nSUBMIT_TIME=2026-11-05T19:00:00+00:00\n'
+                            f'DEVICE={device}\nDEVICE_REQUEST_RAW={device}\nEXIT_CODE={code}\n'
+                            'START_TIME=2026-11-05T19:30:00+00:00\nFINISH_TIME=2026-11-05T19:30:00+00:00\n')
+            with patch.object(usage.time, 'time', return_value=self.now):
+                task = usage.read_done(path)
+            if code:
+                self.assertIsInstance(task, usage.AccountingGap)
+            else:
+                self.assertIsNone(task)
+        usage_report.collect(old, self.state, last_output='', now=self.now - 1)
+        valid = self.done()
+        valid.write_text(valid.read_text().replace('Z', '+00:00'))
+        usage_report.collect(old, self.state, last_output='', now=self.now)
+        self.assertEqual(old.execute('SELECT count(*) FROM tasks').fetchone()[0], 4)
+        for path in (self.state / 'done').iterdir():
+            path.unlink()
+        for now in (self.now, self.now + 30):
+            with patch.object(usage.time, 'time', return_value=now):
+                active, errors = usage.collect(self.db, self.state, self.live(count=0), now)
+            self.assertEqual(errors, set())
+            report = usage.report(self.db, now, ZoneInfo('UTC'), active, errors)
+            self.assertEqual(report['covered_from'], usage.timestamp('2026-11-05T19:30:01Z'))
+            self.assertEqual(report['windows'][1]['card_seconds'], 8 * 3600)
+
+    def test_known_failed_finals_bound_the_gap_without_recharging_or_resetting_coverage(self):
+        for name, device, start, code in [('typo', 'autp', '2026-11-05T19:30:00Z', 1),
+                                          ('cancelled', '2', '', 137)]:
+            path = self.state / 'done' / ('task_' + name)
+            path.write_text(f'SUBMIT_USER=alice\nSUBMIT_TIME=2026-11-05T19:00:00Z\n'
+                            f'DEVICE={device}\nDEVICE_REQUEST_RAW={device}\nSTART_TIME={start}\n'
+                            f'FINISH_TIME=2026-11-05T19:30:00Z\nEXIT_CODE={code}\n')
+        self.done()
+        for now in (self.now, self.now + 30):
+            active, errors = usage.collect(self.db, self.state, self.live(count=0), now)
+            self.assertEqual(errors, set())
+            report = usage.report(self.db, now, ZoneInfo('UTC'), active, errors)
+            usage.validate(report)
+            self.assertEqual(report['reason'], 'history_partial')
+            self.assertEqual(report['covered_from'], usage.timestamp('2026-11-05T19:30:01Z'))
+            self.assertTrue(report['windows'][0]['complete'])
+            self.assertFalse(report['windows'][1]['complete'])
+            self.assertEqual(report['windows'][0]['card_seconds'], 4 * 3600)
+            self.assertEqual(report['windows'][1]['card_seconds'], 8 * 3600)
+        usage.archive_record(self.db, path)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0], 1)
+
     def test_running_final_archive_and_cleanup_are_idempotent(self):
         active, errors = usage.collect(self.db, self.state, self.live(), self.now)
         report = usage.report(self.db, self.now, ZoneInfo('UTC'), active, errors)

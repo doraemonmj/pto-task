@@ -41,6 +41,34 @@ class QueueErrors(QueueFixture):
         path.write_text("#!/bin/bash\n" + body + "\n")
         path.chmod(0o755)
 
+    def test_bad_device_is_rejected_before_publication(self):
+        for device in ("autp", "0,,1", "01", "0,0", "auto:0", "1,", "-1"):
+            with self.subTest(device=device):
+                self.assertIn("--device", self.fail_cli("--device", device, "true"))
+        self.assertFalse(any(self.pending.iterdir()))
+
+    def test_old_invalid_request_is_rejected_without_execution(self):
+        (self.pending / JOB).write_text("DEVICE=autp\nCOMMAND=touch ran\n")
+        self.start_daemon()
+        result = self.done(JOB)
+        self.assertEqual(result["ACCOUNTING_STATE"], "not_started")
+        self.assertEqual(result["EXIT_CODE"], "126")
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_device_validation_covers_sequence_and_integer_overflow(self):
+        too_many = "18446744073709551617"  # signed Bash arithmetic wraps this to 1
+        self.fail_cli("--device", "auto:" + too_many, "true")
+        self.fail_cli("--device-num", too_many, "true")
+        (self.root / "task-submit.conf").write_text("DEVICE_SEQ_1=01\n")
+        self.assertIn("DEVICE_SEQ_1", self.fail_cli("--device", "auto", "true"))
+        self.assertFalse(any(self.pending.iterdir()))
+        (self.pending / JOB).write_text(f"DEVICE=auto:{too_many}\nCOMMAND=touch ran\n")
+        self.start_daemon()
+        result = self.done(JOB)
+        self.assertEqual(result["ACCOUNTING_STATE"], "not_started")
+        self.assertEqual(result["EXIT_CODE"], "126")
+        self.assertFalse((self.root / "ran").exists())
+
     def test_distinct_causes_preserve_original_error(self):
         for code, hint in ((errno.EROFS, "只读"), (errno.EPERM, "访问被拒绝"),
                            (errno.EACCES, "文件属主"), (errno.ENOSPC, "inode"),

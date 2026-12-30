@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import sys
 import time
+from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 sys.dont_write_bytecode = True
@@ -28,7 +29,8 @@ MAX_USERS = 512
 MAX_SECONDS = 10**12
 RECONCILE_SECONDS = 300
 RETENTION_DAYS = 35
-FIELDS = {'SUBMIT_USER', 'SUBMIT_TIME', 'START_TIME', 'FINISH_TIME', 'DEVICE', 'EXIT_CODE', 'ACCOUNTING_STATE'}
+FIELDS = {'SUBMIT_USER', 'SUBMIT_TIME', 'START_TIME', 'FINISH_TIME', 'DEVICE', 'DEVICE_REQUEST_RAW',
+          'EXIT_CODE', 'ACCOUNTING_STATE'}
 
 
 def root_path():
@@ -147,6 +149,18 @@ def fingerprint(path):
             info.st_mode, info.st_uid]
 
 
+@dataclass(frozen=True)
+class AccountingGap:
+    """A terminal failure with a known end but no trustworthy card interval."""
+    end: int
+    reason: str
+
+
+def explicit_request(devices):
+    # The legacy scheduler recognized exactly "auto" and the "auto:" namespace.
+    return devices != 'auto' and not devices.startswith('auto:')
+
+
 def read_done(path):
     """Read trusted accounting fields, excluding explicit and legacy rejections."""
     before = path.lstat()
@@ -178,17 +192,61 @@ def read_done(path):
     if devices in ('', 'none'):
         return None
     ids = devices.split(',')
-    if any(not x.isdigit() for x in ids) or len(set(ids)) != len(ids):
+    unresolved = any(not x.isdigit() for x in ids) or len(set(ids)) != len(ids)
+    # Recovery can publish a final result between claim and recording START_TIME.
+    # Old clients also forwarded misspelled explicit requests verbatim. Neither
+    # proves that the job never ran. Record a coverage gap, not a zero charge.
+    if 'ACCOUNTING_STATE' not in values and values.get('SUBMIT_USER') and values.get('SUBMIT_TIME'):
+        interrupted = values.get('EXIT_CODE') == '137' and values.get('START_TIME') == ''
+        invalid = (unresolved and values.get('EXIT_CODE') == '1'
+                   and devices == values.get('DEVICE_REQUEST_RAW') and explicit_request(devices))
+        if interrupted or invalid:
+            submitted = timestamp(values['SUBMIT_TIME'])
+            end = timestamp(values['FINISH_TIME'])
+            start = submitted if interrupted else timestamp(values['START_TIME'])
+            if not 0 <= submitted <= start <= end <= time.time():
+                raise ValueError('invalid failure interval')
+            return AccountingGap(end, 'interrupted before start was recorded' if interrupted
+                                 else 'invalid device assignment')
+    if unresolved:
         raise ValueError('unresolved device assignment')
     return (path.name, timestamp(values['START_TIME']), values['SUBMIT_USER'], None,
             timestamp(values['FINISH_TIME']), len(ids))
 
 
+def record_done(db, task):
+    if isinstance(task, AccountingGap):
+        # Reconciliation and cleanup can revisit the same record. Its fixed
+        # end must neither reset coverage on each visit nor undo a later gap.
+        db.execute("UPDATE meta SET value=max(value, ?) WHERE key='covered_from'", (task.end + 1,))
+    elif task:
+        put(db, task, True)
+
+
 def archive_record(db, path):
     task = read_done(path)
-    if task:
-        put(db, task, True)
+    record_done(db, task)
     db.commit()
+    if isinstance(task, AccountingGap):
+        print(f'{path.name}: partial accounting ({task.reason})', file=sys.stderr)
+
+
+def import_archive_task(db, task_id, user, start, end, devices, code):
+    if devices in ('', 'none'):
+        return
+    if (not isinstance(task_id, str) or not task_id or not isinstance(user, str) or not user
+            or not isinstance(devices, str) or not isinstance(start, (int, float))
+            or not isinstance(end, (int, float)) or not 0 <= start <= end <= MAX_SECONDS):
+        raise ValueError('invalid archived task')
+    ids = devices.split(',')
+    if not all(x.isdigit() for x in ids) or len(ids) != len(set(ids)):
+        # The old database lacks the raw request. Only recognize an immediate
+        # failure, never a successful allocation or an unresolved auto request.
+        if code == 1 and explicit_request(devices) and start == end <= time.time():
+            record_done(db, AccountingGap(int(end), 'invalid device assignment'))
+            return
+        raise ValueError('invalid archived devices')
+    put(db, (task_id, int(start), user, None, int(end), len(ids)), True, source_rank=1)
 
 
 def import_archive(db, path):
@@ -210,13 +268,18 @@ def import_archive(db, path):
     if path.is_file():
         # Never initialize, migrate, chmod or query sessions in the old archive.
         with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as old:
-            for task_id, user, start, end, devices in old.execute(
-                    'SELECT task_id,username,started,finished,devices FROM tasks'):
-                ids = [x for x in devices.split(',') if x]
-                if not all(x.isdigit() for x in ids) or len(ids) != len(set(ids)):
-                    raise ValueError('invalid archived devices')
-                if ids:
-                    put(db, (task_id, int(start), user, None, int(end), len(ids)), True, source_rank=1)
+            columns = {row[1] for row in old.execute('PRAGMA table_info(tasks)')}
+            status = 'exit_code' if 'exit_code' in columns else 'NULL'
+            incomplete = False
+            for row in old.execute(
+                    f'SELECT task_id,username,started,finished,devices,{status} FROM tasks'):
+                try:
+                    import_archive_task(db, *row)
+                except ValueError:
+                    incomplete = True
+            # Preserve valid rows, but keep the warning and retry incomplete imports.
+            if incomplete:
+                raise ValueError('invalid task in old archive')
     if generation() == before:
         cache_set(db, 'archive_generation', before)
 
@@ -241,8 +304,7 @@ def collect_done(db, directory, now):
                 task = read_done(path)
                 if stamp != json.dumps(fingerprint(path)):
                     raise ValueError('task changed while importing')
-                if task:
-                    put(db, task, True)
+                record_done(db, task)
                 db.execute('INSERT OR REPLACE INTO done_files VALUES (?,?)', (path.name, stamp))
         except (OSError, ValueError, KeyError):
             errors.add('task_record_incomplete')

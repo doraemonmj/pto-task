@@ -270,7 +270,10 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
 管理:
   task-submit --list                           查看调度、父子任务内存预算、提交限制、日志清理及队列
   账号被禁止提交或超过提交频率、任务数量上限时返回 75，不入队。默认合计排队和运行中的任务。
-  task-submit --priority [list]                查看应急置顶及优先排队授权
+  task-submit --emergency [list]               查看紧急队列授权（默认无人，仅限紧急情况）
+  sudo task-submit --emergency grant <user> [--minutes N]  最高优先级，默认 5 分钟，最多 720 分钟（12 小时）
+  sudo task-submit --emergency revoke <user>   立即撤销紧急权限
+  task-submit --priority [list]                查看紧急授权、任务置顶及优先排队授权
   sudo task-submit --priority boost <task-id>...   按给定顺序置顶 Pending 任务，最长 30 分钟
   sudo task-submit --priority unboost <task-id>... 撤销指定任务的置顶
   sudo task-submit --priority grant <user> [--days N]  授权优先排队（默认/最多 14 天）
@@ -417,7 +420,7 @@ while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
             fi
             PTOAS_VERSION="$2"; shift 2 ;;
         # 子命令：不在此处消费，留给下面的主 case 分派
-        --version|--skill|--device-usage|--usage-ranking|--wait|--status|--log|--cancel|--kill|--list|--clean|--maintenance|--devices|--find|--stats|--usage|--priority|--help|-h)
+        --version|--skill|--device-usage|--usage-ranking|--wait|--status|--log|--cancel|--kill|--list|--clean|--maintenance|--devices|--find|--stats|--usage|--priority|--emergency|--help|-h)
             break ;;
         # 未知选项必须硬失败。此处曾是 `*) break`，会把未识别的 flag 连同其后的
         # --run/--timeout 一起当作任务命令提交，且 RUN_MODE 未置位时静默 exit 0
@@ -432,12 +435,31 @@ while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
 done
 
 is_positive_int() {
-    [[ "$1" =~ ^[1-9][0-9]*$ ]]
+    # Bound decimal input before Bash's signed 64-bit pool comparisons.
+    [[ "$1" =~ ^[1-9][0-9]{0,17}$ ]]
 }
 
 normalize_device_request() {
+    # Normalize the legacy auto:N spelling before checking pool capacity.
+    if [[ -z "$DEVICE_NUM" && "$LOCK_DEVICE" =~ ^auto:([1-9][0-9]*)$ ]]; then
+        DEVICE_NUM=${BASH_REMATCH[1]}
+        LOCK_DEVICE=auto
+    fi
+    case "$LOCK_DEVICE" in
+        ""|none|auto) ;;
+        *)
+            if ! device_list_is_valid "$LOCK_DEVICE"; then
+                echo "错误: --device 格式无效，请使用 auto、单个卡号或逗号分隔的卡号列表（如 0,1）" >&2
+                exit 1
+            fi
+            if [[ "$LOCK_DEVICE" == *,* && -n "$(device_list_duplicates "$LOCK_DEVICE")" ]]; then
+                echo "错误: --device 不能包含重复卡号" >&2
+                exit 1
+            fi
+            ;;
+    esac
     if [[ -n "$DEVICE_NUM" ]] && ! is_positive_int "$DEVICE_NUM"; then
-        echo "${C_RED}错误: --device-num 必须为正整数${C_RESET}" >&2
+        echo "${C_RED}错误: --device-num 必须为正整数，最多 18 位${C_RESET}" >&2
         exit 1
     fi
 
@@ -595,7 +617,7 @@ device_list_count() {
 
 device_list_is_valid() {
     local list="$1"
-    [[ -z "$list" || "$list" =~ ^[0-9]+(,[0-9]+)*$ ]]
+    [[ -z "$list" || "$list" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]
 }
 
 device_list_duplicates() {
@@ -1050,9 +1072,9 @@ apply_device_sequence() {
     [[ -z "$seq" ]] && return 0
 
     # 格式校验：逗号分隔的非负整数
-    if [[ ! "$seq" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    if ! device_list_is_valid "$seq"; then
         echo "${C_RED}错误: 配置文件 $DEVICE_CONF_PATH 中 DEVICE_SEQ_${n} 格式无效: '$seq'${C_RESET}" >&2
-        echo "${C_DIM}应为逗号分隔的非负整数、个数等于 ${n}，如 DEVICE_SEQ_${n}=0,1,2,3${C_RESET}" >&2
+        echo "${C_DIM}卡号不允许前导零，应为逗号分隔的非负整数、个数等于 ${n}，如 DEVICE_SEQ_${n}=0,1,2,3${C_RESET}" >&2
         exit 1
     fi
 
@@ -2319,39 +2341,52 @@ maintenance_cmd() {
     esac
 }
 
+# Read each public task record once for --list. The pending owner always
+# comes from stat, never from fields supplied by the submitting client.
+read_list_record() {
+    local file=$1 line
+    local -n result=$2
+    result=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            SUBMIT_USER=*|COMMAND=*|DEVICE=*|START_TIME=*|FINISH_TIME=*|EXIT_CODE=*)
+                result["${line%%=*}"]=${line#*=} ;;
+        esac
+    done 2>/dev/null < "$file"
+}
+
 # 格式化时间差
 format_age() {
-    local file="$1"
-    local now
-    now=$(date +%s)
-    local mtime
-    mtime=$(stat -c %Y "$file" 2>/dev/null) || return
+    local -n formatted=$1
+    local file="$2" mtime="${3:-}" now
+    formatted=""
+    printf -v now '%(%s)T' -1
+    [[ -n "$mtime" ]] || mtime=$(stat -c %Y "$file" 2>/dev/null) || return
     local diff=$((now - mtime))
     if [[ $diff -lt 60 ]]; then
-        echo "${diff}s"
+        formatted="${diff}s"
     elif [[ $diff -lt 3600 ]]; then
-        echo "$((diff / 60))m"
+        formatted="$((diff / 60))m"
     elif [[ $diff -lt 86400 ]]; then
-        echo "$((diff / 3600))h"
+        formatted="$((diff / 3600))h"
     else
-        echo "$((diff / 86400))d"
+        formatted="$((diff / 86400))d"
     fi
 }
 
 # 从 COMMAND 中去掉 npu-lock 包装，还原用户原始命令
 strip_npu_lock() {
-    local cmd="$1"
+    local -n command_text=$1
+    [[ "$command_text" == npu-lock\ * ]] || return 0
     # 去掉 npu-lock N -c "..." 包装
-    if [[ "$cmd" =~ ^npu-lock\ [0-9,]+\ -c\ \"(.*)\"$ ]]; then
-        echo "${BASH_REMATCH[1]}"
+    if [[ "$command_text" =~ ^npu-lock\ [0-9,]+\ -c\ \"(.*)\"$ ]]; then
+        command_text=${BASH_REMATCH[1]}
     # 去掉 npu-lock N -- bash -c "..." 包装（旧格式）
-    elif [[ "$cmd" =~ ^npu-lock\ [0-9,]+\ --\ bash\ -c\ \"(.*)\"$ ]]; then
-        echo "${BASH_REMATCH[1]}"
+    elif [[ "$command_text" =~ ^npu-lock\ [0-9,]+\ --\ bash\ -c\ \"(.*)\"$ ]]; then
+        command_text=${BASH_REMATCH[1]}
     # 去掉 npu-lock N -- ... 包装（旧格式，无 bash -c）
-    elif [[ "$cmd" =~ ^npu-lock\ [0-9,]+\ --\ (.+)$ ]]; then
-        echo "${BASH_REMATCH[1]}"
-    else
-        echo "$cmd"
+    elif [[ "$command_text" =~ ^npu-lock\ [0-9,]+\ --\ (.+)$ ]]; then
+        command_text=${BASH_REMATCH[1]}
     fi
 }
 
@@ -2409,10 +2444,49 @@ format_remaining() {
     fi
 }
 
+emergency_list() {
+    local now user
+    local -a users
+    printf -v now '%(%s)T' -1
+    priority_load_emergency "$now" || return 1
+    if (( ! ${#EMERGENCY_UNTIL[@]} )); then
+        if [[ "${1:-}" != active ]]; then echo "紧急队列: 无有效授权"; fi
+        return 0
+    fi
+    echo "紧急队列（最高优先级）"
+    mapfile -t users < <(printf '%s\n' "${!EMERGENCY_UNTIL[@]}" | sort)
+    for user in "${users[@]}"; do
+        printf '  %-20s 到期 %s\n' "$user" "$(date -d "@${EMERGENCY_UNTIL[$user]}" '+%Y-%m-%d %H:%M:%S')"
+    done
+}
+
+emergency_cmd() {
+    local action=${1:-list}
+    shift || true
+    if ! declare -F priority_load_emergency >/dev/null; then
+        echo "错误: 紧急队列组件未安装完整，请核对 task-submit 版本" >&2
+        return 1
+    fi
+    case "$action" in
+        list)
+            (( $# == 0 )) || { echo "错误: --emergency list 不接受额外参数" >&2; return 1; }
+            emergency_list ;;
+        grant|revoke)
+            if (( EUID != 0 )); then
+                echo "错误: 只有 root 可以调整紧急队列授权" >&2
+                return 1
+            fi
+            command -p python3 -I -B "$SCRIPT_DIR/priority_boost.py" "emergency-$action" \
+                "${PRIORITY_FILE%.conf}-emergency.conf" "$STATE_DIR" "${PRIORITY_AGING_SECONDS:-1800}" "$@" ;;
+        *) echo "错误: --emergency 只支持 list / grant / revoke" >&2; return 1 ;;
+    esac
+}
+
 show_priority_banner() {
     local user expiry remaining now out=""
     local -a users
     declare -F priority_load_grants >/dev/null || return 0
+    if declare -F priority_load_emergency >/dev/null; then emergency_list active; fi
     priority_load_grants
     (( ${#PRIORITY_GRANT_UNTIL[@]} )) || return 0
     printf -v now '%(%s)T' -1
@@ -2433,6 +2507,7 @@ priority_list() {
         echo "${C_RED}错误: 优先队列组件未安装完整，请重新运行 setup.sh${C_RESET}" >&2
         return 1
     fi
+    if declare -F priority_load_emergency >/dev/null; then emergency_list active; fi
     if [[ -s "${PRIORITY_FILE%.conf}-boost.conf" && "${PRIORITY_AGING_SECONDS:-1800}" != 0 ]]; then
         priority_boost_cmd list || echo "应急置顶信息暂不可用" >&2
     fi
@@ -2655,6 +2730,7 @@ show_queue_config() {
 # 列出任务（增强版）
 list_tasks() {
     local has_any=false dir
+    local -A task_fields=()
     for dir in "$PENDING_DIR" "$RUNNING_DIR" "$DONE_DIR"; do
         if [[ ! -d "$dir" || ! -r "$dir" || ! -x "$dir" ]]; then
             echo "警告: 无法读取 $dir，任务列表可能不完整。请核对 STATE_DIR 和目录权限。" >&2
@@ -2708,22 +2784,24 @@ list_tasks() {
             f=${pending_files[index]}
             [[ -f "$f" && "$f" != *.env ]] || continue
             priority_tag=""
-            if (( index < priority_count )); then
-                priority_tag="[优先 #$((index + 1))] "
-                if (( index < SCHEDULER_BOOST_COUNT )); then
+            if (( index < SCHEDULER_EMERGENCY_COUNT )); then
+                priority_tag="[紧急 #$((index + 1))] "
+            elif (( index < priority_count )); then
+                priority_tag="[优先 #$((index + 1 - SCHEDULER_EMERGENCY_COUNT))] "
+                if (( index < SCHEDULER_EMERGENCY_COUNT + SCHEDULER_BOOST_COUNT )); then
                     priority_tag+="[应急置顶] "
                 fi
             fi
+            local tid submit_user cmd dev age metadata
+            tid=${f##*/}
+            metadata=$(stat -c '%Y %U' -- "$f" 2>/dev/null) || continue
+            submit_user=${metadata#* }
+            read_list_record "$f" task_fields || [[ -f "$f" ]] || continue
             has_any=true
-            local tid submit_user
-            tid=$(basename "$f")
-            submit_user=$(stat -c %U -- "$f" 2>/dev/null) || continue
-            local cmd
-            cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
-            local dev
-            dev=$(grep "^DEVICE=" "$f" | cut -d= -f2-)
-            local age
-            age=$(format_age "$f")
+            cmd=${task_fields[COMMAND]:-}
+            strip_npu_lock cmd
+            dev=${task_fields[DEVICE]:-}
+            format_age age "$f" "${metadata%% *}"
             if [[ -f "$STAGE_DIR/children/$tid" ]]; then
                 cmd="[WAIT_DEVICE parent=$(cat "$STAGE_DIR/children/$tid")] $cmd"
             fi
@@ -2742,16 +2820,15 @@ list_tasks() {
         for f in "${running_files[@]}"; do
             [[ -f "$f" ]] || continue
             [[ "$f" == *.env ]] && continue
+            local tid submit_user cmd dev age
+            tid=${f##*/}
+            read_list_record "$f" task_fields || [[ -f "$f" ]] || continue
             has_any=true
-            local tid submit_user
-            tid=$(basename "$f")
-            submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" 2>/dev/null | cut -d= -f2-)
-            local cmd
-            cmd=$(strip_npu_lock "$(grep "^COMMAND=" "$f" | cut -d= -f2-)")
-            local dev
-            dev=$(grep "^DEVICE=" "$f" | cut -d= -f2-)
-            local age
-            age=$(format_age "$f")
+            submit_user=${task_fields[SUBMIT_USER]:-}
+            cmd=${task_fields[COMMAND]:-}
+            strip_npu_lock cmd
+            dev=${task_fields[DEVICE]:-}
+            format_age age "$f"
             if [[ -f "$STAGE_DIR/children/$tid" ]]; then
                 local parent phase
                 parent=$(cat "$STAGE_DIR/children/$tid")
@@ -2785,17 +2862,18 @@ list_tasks() {
                 [[ "$reason" == "-" ]] || tag+="[$reason] "
                 [[ "$start_time" != "-" && "$finish_time" != "-" ]] || start_time=""
             elif [[ -f "$f" ]]; then
-                tid=$(basename "$f")
-                submit_user=$(grep -m1 '^SUBMIT_USER=' "$f" | cut -d= -f2-)
-                exit_code=$(grep "^EXIT_CODE=" "$f" | cut -d= -f2-)
-                cmd=$(grep "^COMMAND=" "$f" | cut -d= -f2-)
-                start_time=$(grep "^START_TIME=" "$f" | cut -d= -f2-)
-                finish_time=$(grep "^FINISH_TIME=" "$f" | cut -d= -f2-)
+                tid=${f##*/}
+                read_list_record "$f" task_fields || continue
+                submit_user=${task_fields[SUBMIT_USER]:-}
+                exit_code=${task_fields[EXIT_CODE]:-}
+                cmd=${task_fields[COMMAND]:-}
+                start_time=${task_fields[START_TIME]:-}
+                finish_time=${task_fields[FINISH_TIME]:-}
             else
                 continue
             fi
             has_any=true
-            cmd=$(strip_npu_lock "$cmd")
+            strip_npu_lock cmd
             # printf measures the em dash in bytes. Pad it to seven display columns.
             local duration="      —"
             if [[ -n "$start_time" && -n "$finish_time" ]]; then
@@ -2814,7 +2892,7 @@ list_tasks() {
                 fi
             fi
             local age
-            age=$(format_age "$f")
+            format_age age "$f"
             if (( ${#cmd} > 80 )); then
                 if [[ -n "$tag" ]]; then
                     cmd="${cmd:0:38}...${cmd: -39}"
@@ -2944,6 +3022,10 @@ case "${1:-}" in
     --usage)
         shift
         exec python3 "$SCRIPT_DIR/usage_report.py" "${@:-status}"
+        ;;
+    --emergency)
+        shift
+        emergency_cmd "$@"
         ;;
     --priority)
         shift

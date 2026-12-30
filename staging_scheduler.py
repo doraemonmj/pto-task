@@ -326,10 +326,16 @@ def tick(
             print(f"staging admission paused: {exc}", file=sys.stderr)
             paused = True
     priority = ranks or {}
+    if not lookahead and not paused:
+        # Without a position limit the daemon sends only the emergency prefix.
+        # Rank those parents first, without denying admission to other jobs.
+        parents = (line[6:].strip() for line in order if line.startswith("stage_"))
+        priority = {name: position for position, name in enumerate(parents)}
+    fallback = lookahead or len(priority)
     active = jobs.values()
     used = reserved_bytes(active)
     preparing = sum(j["phase"] == "STAGING" for j in active)
-    for j in sorted(active, key=lambda r: (priority.get(r["id"], lookahead), r["start"], r["id"])):
+    for j in sorted(active, key=lambda r: (priority.get(r["id"], fallback), r["start"], r["id"])):
         old = j["phase"]
         try:
             # initialize() verified the account against the original request owner.

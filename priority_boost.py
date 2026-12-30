@@ -1,15 +1,16 @@
-"""Admin-only, expiring moves to the front of the pending queue."""
+"""Admin-only, expiring emergency grants and individual pending-task boosts."""
 
 import fcntl
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import sys
 import syslog
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,6 +18,8 @@ if __name__ == "__main__":
 from staging_store import ID as TASK_ID, StageStore
 
 TTL_NS = 30 * 60 * 1_000_000_000
+EMERGENCY_DEFAULT_MINUTES = 5
+EMERGENCY_MAX_MINUTES = 12 * 60
 
 
 def pending_stamp(state, task_id):
@@ -35,22 +38,24 @@ def pending_stamp(state, task_id):
     return info.st_ctime_ns
 
 
-def active_boosts(ledger, state, now):
-    # File order is dispatch order. The scheduler matches these same fields
-    # against its existing batched stat snapshot, without running Python.
+def ledger_lines(ledger):
     try:
         info = ledger.lstat()
     except FileNotFoundError:
-        return {}
+        return []
     if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022:
-        raise ValueError(f"置顶记录权限异常: {ledger}")
+        raise ValueError(f"优先级记录权限异常: {ledger}")
     try:
-        lines = ledger.read_text(encoding="ascii").splitlines()
+        return ledger.read_text(encoding="ascii").splitlines()
     except FileNotFoundError:
-        # A concurrent unboost may have removed the last record.
-        return {}
+        return []
+
+
+def active_boosts(ledger, state, now):
+    # File order is dispatch order. The scheduler matches these same fields
+    # against its existing batched stat snapshot, without running Python.
     active = {}
-    for line in lines:
+    for line in ledger_lines(ledger):
         fields = line.split()
         if len(fields) != 3 or not TASK_ID.fullmatch(fields[0]):
             continue
@@ -81,8 +86,8 @@ def publish(ledger, entries):
         return
     with tempfile.NamedTemporaryFile("w", dir=ledger.parent, delete=False) as out:
         try:
-            for task_id, (stamp, expiry) in entries.items():
-                out.write(f"{task_id} {stamp} {expiry}\n")
+            for key, (stamp, expiry) in entries.items():
+                out.write(f"{key} {stamp} {expiry}\n")
             out.flush()
             os.fchmod(out.fileno(), 0o644)
             os.replace(out.name, ledger)
@@ -90,16 +95,13 @@ def publish(ledger, entries):
             Path(out.name).unlink(missing_ok=True)
 
 
-def update(action, ledger, state, ids):
+@contextmanager
+def locked_ledger(ledger, state):
     if os.geteuid() != 0:
-        raise PermissionError("只有 root 可以置顶或撤销置顶")
-    if action not in ("boost", "unboost") or not ids:
-        raise ValueError("请指定 boost 或 unboost 和至少一个任务 ID")
-    if len(set(ids)) != len(ids) or not all(TASK_ID.fullmatch(i) for i in ids):
-        raise ValueError("任务 ID 格式错误或重复")
+        raise PermissionError("只有 root 可以调整紧急队列或置顶任务")
     directory = ledger.parent.lstat()
     if not stat.S_ISDIR(directory.st_mode) or directory.st_uid or directory.st_mode & 0o022:
-        raise ValueError("置顶记录目录必须由 root 管理且不可由其他用户写入")
+        raise ValueError("优先级记录目录必须由 root 管理且不可由其他用户写入")
 
     with ExitStack() as locks:
         # Serialize administrators, then publish between dispatch snapshots.
@@ -108,6 +110,15 @@ def update(action, ledger, state, ids):
         dispatch = state / "running" / ".dispatch-lock.env"
         if dispatch.exists():
             fcntl.flock(locks.enter_context(dispatch.open("rb")), fcntl.LOCK_EX)
+        yield locks
+
+
+def update(action, ledger, state, ids):
+    if action not in ("boost", "unboost") or not ids:
+        raise ValueError("请指定 boost 或 unboost 和至少一个任务 ID")
+    if len(set(ids)) != len(ids) or not all(TASK_ID.fullmatch(i) for i in ids):
+        raise ValueError("任务 ID 格式错误或重复")
+    with locked_ledger(ledger, state) as locks:
         requested = {}
         for task_id in ids:
             stamp = pending_stamp(state, task_id)
@@ -132,8 +143,61 @@ def update(action, ledger, state, ids):
         syslog.syslog(syslog.LOG_NOTICE, f"admin={actor} priority={action} task={task_id}")
 
 
+def emergency(action, ledger, state, aging, args):
+    if not args or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args[0]):
+        raise ValueError("请指定一个有效的用户名")
+    user, *options = args
+    grant = action == "emergency-grant"
+    minutes = EMERGENCY_DEFAULT_MINUTES
+    if options:
+        if (not grant or len(options) != 2 or options[0] != "--minutes"
+                or not re.fullmatch(r"[1-9][0-9]{0,2}", options[1])
+                or int(options[1]) > EMERGENCY_MAX_MINUTES):
+            raise ValueError(f"仅 grant 可指定 --minutes，时长为 1 到 {EMERGENCY_MAX_MINUTES} 分钟")
+        minutes = int(options[1])
+    if grant:
+        if int(aging) <= 0:
+            raise ValueError("PRIORITY_AGING_SECONDS=0 已关闭优先排序")
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            raise ValueError(f"用户 {user} 不存在") from None
+
+    with locked_ledger(ledger, state):
+        # Match priority_load_emergency. Do not renew a grant by replaying a
+        # command, and never carry a permanent or future grant into a rewrite.
+        now = int(time.time())
+        active = {}
+        for line in ledger_lines(ledger):
+            match = re.fullmatch(r"([A-Za-z0-9_][A-Za-z0-9_.-]*) ([1-9][0-9]{9}) ([1-9][0-9]{9})", line)
+            if match:
+                name, start, expiry = match.groups()
+                if int(start) <= now < int(expiry) <= int(start) + EMERGENCY_MAX_MINUTES * 60:
+                    active[name] = (int(start), int(expiry))
+        if grant:
+            if user in active:
+                raise ValueError(f"{user} 已有紧急授权，不能续期")
+            until = now + minutes * 60
+            active[user] = (now, until)
+        else:
+            if user not in active:
+                raise ValueError(f"{user} 当前没有紧急授权")
+            _, until = active.pop(user)
+        publish(ledger, active)
+
+    actor = os.environ.get("SUDO_USER", "root")
+    syslog.openlog("pto-task", facility=syslog.LOG_AUTHPRIV)
+    syslog.syslog(syslog.LOG_NOTICE, f"admin={actor} priority={action} user={user} expiry={until}")
+    if grant:
+        print(f"已开启 {user} 的紧急队列权限，{minutes} 分钟后自动失效")
+    else:
+        print(f"已撤销 {user} 的紧急队列权限")
+
+
 def main(action, path, state_dir, aging, *ids):
     ledger, state = Path(path), Path(state_dir)
+    if action in ("emergency-grant", "emergency-revoke"):
+        return emergency(action, ledger, state, aging, ids)
     if action == "list":
         for rank, (task_id, (_, expiry)) in enumerate(
             active_boosts(ledger, state, time.time_ns()).items(), 1

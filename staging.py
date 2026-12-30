@@ -240,6 +240,7 @@ def main():
     parser.add_argument("--grace", type=int)
     parser.add_argument("--cleanup-grace", type=int)
     parser.add_argument("--lookahead", type=int, default=0)
+    parser.add_argument("--emergency-order", action="store_true")
     parser.add_argument("--mode")
     parser.add_argument("--no-accounting", action="store_true")
     parser.add_argument("--paused", action="store_true")
@@ -265,7 +266,7 @@ def main():
             grace=args.grace,
             cleanup_grace=args.cleanup_grace,
             lookahead=args.lookahead,
-            order=sys.stdin if args.lookahead else (),
+            order=sys.stdin if args.lookahead or args.emergency_order else (),
             paused=args.paused,
             submit_limits=args.submit_limits,
         )

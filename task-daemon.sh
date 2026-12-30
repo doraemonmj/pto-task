@@ -119,9 +119,17 @@ stage_daemon() {
 
 stage_preload_order() {
     # Run in a subshell. Never put a preparation request in the dispatch list.
-    local file name
+    local file name limit now
+    if [[ "$STAGING_LOOKAHEAD" == 0 ]]; then
+        # Avoid sorting the whole queue for expired grants on an unlimited host.
+        printf -v now '%(%s)T' -1
+        priority_load_emergency "$now" || return 1
+        (( ${#EMERGENCY_UNTIL[@]} )) || return 0
+    fi
     scheduler_order_pending_tasks log preload || return 1
-    for file in "${SCHEDULER_ORDERED_TASKS[@]}"; do
+    limit=${#SCHEDULER_ORDERED_TASKS[@]}
+    if [[ "$STAGING_LOOKAHEAD" == 0 ]]; then limit=$SCHEDULER_EMERGENCY_COUNT; fi
+    for file in "${SCHEDULER_ORDERED_TASKS[@]:0:limit}"; do
         name=${file##*/}
         [[ "$name" =~ ^(stage_)?task_[0-9]{8}_[0-9]{6}_[0-9]+$ ]] || continue
         printf '%s\n' "$name"
@@ -135,9 +143,13 @@ stage_tick() {
     local order=""
     if [[ -e "$MAINT_FILE" || "${1:-}" == paused ]]; then
         flags+=(--paused)
-    elif [[ "$STAGING_LOOKAHEAD" != 0 ]]; then
+    elif [[ "$STAGING_LOOKAHEAD" != 0 || -s "${PRIORITY_FILE%.conf}-emergency.conf" ]]; then
         if order=$(stage_preload_order); then
-            flags+=(--lookahead "$STAGING_LOOKAHEAD")
+            if [[ "$STAGING_LOOKAHEAD" == 0 ]]; then
+                flags+=(--emergency-order)
+            else
+                flags+=(--lookahead "$STAGING_LOOKAHEAD")
+            fi
         else
             # A missing queue record must not stall releases and cancellations.
             flags+=(--paused)

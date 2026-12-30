@@ -115,6 +115,27 @@ priority_remove_grant() {
     ) 9>>"$dir/.priority.lock"
 }
 
+# Emergency access is a separate, normally absent ledger. Never promote an
+# aging task or a regular grant into this tier. Use the same constraints as
+# priority_boost.py, including the maximum lifetime even for hand-edited files.
+declare -gA EMERGENCY_UNTIL=()
+priority_load_emergency() {
+    local now=$1 ledger line user start expiry
+    EMERGENCY_UNTIL=()
+    [[ -n "${PRIORITY_FILE:-}" && "${PRIORITY_AGING_SECONDS:-1800}" != 0 ]] || return 0
+    ledger="${PRIORITY_FILE%.conf}-emergency.conf"
+    [[ -f "$ledger" && ! -L "$ledger" && -r "$ledger" ]] || return 0
+    [[ $(stat -c '%u:%a' -- "$ledger" 2>/dev/null) =~ ^0:[0-7][0145][0145]$ ]] || return 0
+    local pattern='^([A-Za-z0-9_][A-Za-z0-9_.-]*) ([1-9][0-9]{9}) ([1-9][0-9]{9})$'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ $pattern ]] || continue
+        user=${BASH_REMATCH[1]} start=${BASH_REMATCH[2]} expiry=${BASH_REMATCH[3]}
+        (( start <= now && now < expiry && expiry - start <= 12 * 60 * 60 )) || continue
+        EMERGENCY_UNTIL["$user"]=$expiry
+    done < "$ledger"
+    return 0
+}
+
 # The administrator publishes an ordered batch separately from user grants.
 # Record format: task_id publication_ctime_ns expiry_ns. Expired or replaced
 # requests lose their position without a write by the daemon or a timer.
@@ -158,6 +179,7 @@ priority_load_boosts() {
 SCHEDULER_ORDERED_TASKS=()
 SCHEDULER_PRIORITY_COUNT=0
 SCHEDULER_BOOST_COUNT=0
+SCHEDULER_EMERGENCY_COUNT=0
 
 scheduler_order_pending_tasks() {
     local report_error="${1:-log}"
@@ -165,10 +187,11 @@ scheduler_order_pending_tasks() {
     local -a priority_records=() boosted=()
     local -a files=() normal=()
     local -A classified=()
-    local has_staged=0
+    local has_staged=0 emergency_count=0
 
     SCHEDULER_PRIORITY_COUNT=0
     SCHEDULER_BOOST_COUNT=0
+    SCHEDULER_EMERGENCY_COUNT=0
     SCHEDULER_ORDERED_TASKS=()
     for file in "$PENDING_DIR"/task_*; do
         [[ "$file" != *.env && -f "$file" ]] || continue
@@ -207,6 +230,7 @@ scheduler_order_pending_tasks() {
 
     priority_load_grants || return 1
     now_ns=$(date +%s%N) || return 1
+    priority_load_emergency "$((now_ns / 1000000000))" || return 1
     priority_load_boosts "$now_ns" || return 1
 
     # Publication renames the pending file and sets its ctime.
@@ -218,6 +242,14 @@ scheduler_order_pending_tasks() {
         file=${rest#* }
         [[ -n "$owner" && "$ctime" =~ ^[0-9]+\.[0-9]{9}$ && -n "$file" ]] || continue
         submitted_ns=${ctime/./}
+        if [[ -n "${EMERGENCY_UNTIL[$owner]:-}" ]]; then
+            # A zero sort key precedes every regular eligibility timestamp.
+            # Within the emergency queue use publication time, then task ID.
+            priority_records+=("0 $submitted_ns $file")
+            emergency_count=$((emergency_count + 1))
+            classified["$file"]=priority
+            continue
+        fi
         key="${file##*/} $submitted_ns"
         if [[ -n "${PRIORITY_BOOST_RANK[$key]+set}" ]]; then
             boosted[${PRIORITY_BOOST_RANK[$key]}]="$file"
@@ -267,9 +299,11 @@ scheduler_order_pending_tasks() {
             return 1
         fi
     fi
+    SCHEDULER_EMERGENCY_COUNT=$emergency_count
     SCHEDULER_BOOST_COUNT=${#boosted[@]}
     if (( SCHEDULER_BOOST_COUNT )); then
-        SCHEDULER_ORDERED_TASKS=("${boosted[@]}" "${SCHEDULER_ORDERED_TASKS[@]}")
+        SCHEDULER_ORDERED_TASKS=("${SCHEDULER_ORDERED_TASKS[@]:0:SCHEDULER_EMERGENCY_COUNT}"
+            "${boosted[@]}" "${SCHEDULER_ORDERED_TASKS[@]:SCHEDULER_EMERGENCY_COUNT}")
         SCHEDULER_PRIORITY_COUNT=$((SCHEDULER_PRIORITY_COUNT + SCHEDULER_BOOST_COUNT))
     fi
     SCHEDULER_ORDERED_TASKS+=("${normal[@]}")
