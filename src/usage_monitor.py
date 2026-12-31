@@ -36,8 +36,7 @@ FIELDS = {'SUBMIT_USER', 'SUBMIT_UID', 'SUBMIT_TIME', 'START_TIME', 'FINISH_TIME
 
 
 def root_path():
-    app = Path(__file__).resolve().parent
-    return app.parent if app.name == 'app' else app / 'runtime'
+    return monitor.runtime_root(Path(__file__).resolve().parent)
 
 
 def timestamp(value):

@@ -3,13 +3,15 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-if [[ -f "$APP_DIR/../config/taskqueue.conf" ]]; then
-    TOOL_ROOT="$(dirname "$APP_DIR")"
-    CONF_FILE="${TASKQUEUE_CONF:-$TOOL_ROOT/config/taskqueue.conf}"
+# The source tree keeps mutable data in <repo>/runtime, outside src/.
+if [[ ${APP_DIR##*/} == src ]]; then
+    TOOL_ROOT="${APP_DIR%/*}/runtime"
+elif [[ -f "$APP_DIR/../config/taskqueue.conf" ]]; then
+    TOOL_ROOT="$APP_DIR/.."
 else
     TOOL_ROOT="$APP_DIR/runtime"
-    CONF_FILE="${TASKQUEUE_CONF:-$TOOL_ROOT/config/taskqueue.conf}"
 fi
+CONF_FILE="${TASKQUEUE_CONF:-$TOOL_ROOT/config/taskqueue.conf}"
 [ -f "$CONF_FILE" ] && source "$CONF_FILE"
 STATE_DIR="${STATE_DIR:-$TOOL_ROOT/state}"
 days=7

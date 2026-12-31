@@ -1,6 +1,8 @@
 # TaskQueue 使用说明
 
-> 项目结构、安装和完整配置见 [README.md](README.md)。
+[提交任务](#提交) · [查看队列](#查看) · [管理队列](#管理) · [时间参数](#时间参数) · [管理员部署](#管理员部署) · [仓库结构](README.md#repository-layout)
+
+[配置项说明](docs/administration.md)和[配置模板](config/)列出了服务器默认值。
 
 共享 NPU 机器的任务队列。提交你的命令，系统给你分一张卡并锁住，不用再和别人抢。
 
@@ -20,7 +22,7 @@ PID、进程启动时间和主机启动标识；客户端被强杀、变为僵�
 **先本地验证，再通过 PR 合入 `pypto-tools/npu-taskqueue` 的 `main`。所有服务器只部署主仓主线版本。**
 合入本身不代表要部署。首次安装、手动升级、热修复、自动更新和回退都遵守这条约定。
 
-1. 部署前按 [README 的命令](README.md#install-and-update) 从主仓获取干净的主线副本，记录完整提交 SHA。同一批机器使用同一 SHA，途中主线有新提交留到下一批。
+1. 部署前按[部署指南](docs/deployment.md)从主仓获取干净的主线副本，记录完整提交 SHA。同一批机器使用同一 SHA，途中主线有新提交留到下一批。
 2. 离线传输从该副本执行 `git bundle create ../queue.bundle refs/heads/main`，目标机执行
    `git clone --branch main queue.bundle queue-release`。进入目录核对 `git rev-parse HEAD` 与记录一致，且 `git status --porcelain` 输出为空。禁止部署开发分支、PR head、个人 fork 或临时补丁。回退使用此前验证过的主线提交。
 3. 引入短 ID 前先让资源守护和巡检兼容新旧 ID。每台激活后核对 `task-submit --version` 与
@@ -112,14 +114,14 @@ POOL_AWARE_RESERVATION_MIN_DEVICES=2
 调度模式在 daemon 启动时读取；切换时应先等待 pending 和 running 队列为空，
 再重启服务，避免重启过程终止正在执行的任务。
 
-调度实现由公共规划核心 `schedulers/_core.sh` 和独立策略模块组成。公共核心统一
-计算 pending 顺序（由 `schedulers/_priority.sh` 提供优先授权账本，按
+调度实现由公共规划核心 [`src/schedulers/_core.sh`](src/schedulers/_core.sh) 和独立策略模块组成。公共核心统一
+计算 pending 顺序（由 [`src/schedulers/_priority.sh`](src/schedulers/_priority.sh) 提供优先授权账本，按
 `PRIORITY_AGING_SECONDS` 让老化任务与授权任务进入同一优先批次）、读取任务设备
 快照、执行 8 卡与总并发限制，并在真正认领任务前重新校验设备数、有效卡池和当前
 占用；策略模块只通过 `start`、`defer`、`stop` 返回决策，不能移动队列文件或启动
 进程。当前两个策略都使用模块 API v2。
 
-新增策略只需增加安全命名的 `schedulers/<模式名>.sh`，声明
+新增策略只需增加安全命名的 `src/schedulers/<模式名>.sh`，声明
 `SCHEDULER_MODULE_API_VERSION=2`、与文件名一致的 `SCHEDULER_MODULE_NAME`，并实现
 `scheduler_consider_task`；安装脚本会自动安装仓库中的调度文件，不需要修改 daemon
 的模式列表。下划线开头的 `_core.sh` 与 `_priority.sh` 都不是可选调度模式。所有
@@ -412,7 +414,7 @@ task-submit --device auto --run "python train.py"
 task-submit --device 9 --run "python train.py -d 9"
 
 # 多卡
-task-submit --device auto --device-num 2 --run "python train.py --devices 0,1"
+task-submit --device auto --device-num 2 --run 'python train.py --devices "$TASK_DEVICE"'
 
 # 指定 PTOAS 版本；自动设置 PTOAS_ROOT，并依次把版本根目录和 bin 放到 PATH 前面
 task-submit --ptoas 0.54 --device auto --run "python train.py"

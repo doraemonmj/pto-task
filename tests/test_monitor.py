@@ -2,7 +2,6 @@
 """Monitor contract, kernel-lock, read-only CLI and failure-path tests."""
 import copy
 import fcntl
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,10 +13,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-REPO = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('monitor', REPO / 'monitor.py')
-monitor = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(monitor)
+from queue_paths import REPO, SRC
+import monitor
 
 
 class MonitorTests(unittest.TestCase):
@@ -56,6 +53,10 @@ class MonitorTests(unittest.TestCase):
 
     def write(self, value=None):
         monitor.atomic_json(self.output, value if value is not None else self.collect())
+
+    def test_public_snapshot_locations(self):
+        self.assertEqual(monitor.public_path(SRC), REPO / 'runtime/state/monitor.json')
+        self.assertEqual(monitor.public_path(self.root / 'app'), self.output)
 
     def test_empty_non_contiguous_and_disabled(self):
         value = self.collect()
@@ -247,10 +248,10 @@ class MonitorTests(unittest.TestCase):
     def test_cli_aliases_cwd_environment_cross_user_and_latency(self):
         app = self.root / 'app'
         app.mkdir()
-        shutil.copy(REPO / 'monitor.py', app)
-        shutil.copy(REPO / 'task_ids.py', app)
-        shutil.copy(REPO / 'task_identity.py', app)
-        shutil.copy(REPO / 'task-submit.sh', app / 'task-submit')
+        shutil.copy(SRC / 'monitor.py', app)
+        shutil.copy(SRC / 'task_ids.py', app)
+        shutil.copy(SRC / 'task_identity.py', app)
+        shutil.copy(SRC / 'task-submit.sh', app / 'task-submit')
         (app / 'task-submit').chmod(0o755)
         (self.root / 'pto-task').symlink_to(app / 'task-submit')
         self.task('task_root', '2,5', 'root')

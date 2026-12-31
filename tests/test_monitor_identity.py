@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from queue_paths import SRC
 import task_identity as identity
 import usage_monitor as usage
 
@@ -91,7 +91,6 @@ class SubmitterIdentityTests(unittest.TestCase):
 @unittest.skipUnless(os.geteuid() == 0, 'run in an isolated root container')
 class RootSubmitterLifecycleTests(unittest.TestCase):
     def test_root_execution_keeps_nonroot_submitter_across_all_exit_paths(self):
-        repo = Path(__file__).resolve().parents[1]
         account = pwd.getpwnam('nobody')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -106,8 +105,8 @@ class RootSubmitterLifecycleTests(unittest.TestCase):
             for name in ('task-daemon.sh', 'task-submit.sh', 'npu_lock.sh', 'task_identity.py',
                          'monitor.py', 'daemon_log.py', 'task_ids.py', 'staging.py',
                          'staging_store.py', 'task_history.py', 'submit_limits.py'):
-                shutil.copy(repo / name, app / name)
-            shutil.copytree(repo / 'schedulers', app / 'schedulers')
+                shutil.copy(SRC / name, app / name)
+            shutil.copytree(SRC / 'schedulers', app / 'schedulers')
             (app / 'schedulers').chmod(0o755)
             for path in (app / 'schedulers').iterdir():
                 path.chmod(0o644)

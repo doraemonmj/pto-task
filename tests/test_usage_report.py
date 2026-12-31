@@ -1,4 +1,3 @@
-import importlib.util
 from datetime import timezone
 import json
 import os
@@ -10,11 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-
-module_path = Path(__file__).resolve().parents[1] / 'usage_report.py'
-spec = importlib.util.spec_from_file_location('usage_report', module_path)
-usage = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(usage)
+import queue_paths  # Make the checkout modules importable.
+import usage_report as usage
 
 
 class UsageReportTest(unittest.TestCase):

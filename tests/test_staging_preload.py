@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 
+import queue_paths  # Make the checkout modules importable.
 from staging_preload import admission_ranks
 from staging_store import StageStore
 from test_staging import StagingFixture, WORKLOAD

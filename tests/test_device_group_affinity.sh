@@ -88,8 +88,8 @@ start_pending_task() {
     [[ -z "$assigned" || "$assigned" == none ]] || IN_USE_SET="${IN_USE_SET}${assigned},"
 }
 
-# shellcheck source=../schedulers/_core.sh
-source "$REPO_DIR/schedulers/_core.sh"
+# shellcheck source=../src/schedulers/_core.sh
+source "$REPO_DIR/src/schedulers/_core.sh"
 
 make_task() {
     local task_id="$1" request="$2" pool="$3" affinity="${4:-0}"

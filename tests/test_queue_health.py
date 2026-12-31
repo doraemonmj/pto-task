@@ -6,13 +6,14 @@ import signal
 import subprocess
 import time
 
+from queue_paths import SRC
 import monitor
-from test_ci_lifecycle import QueueFixture, REPO
+from test_ci_lifecycle import QueueFixture
 
 
 class QueueHealth(QueueFixture):
     def cli(self, *args):
-        return subprocess.check_output(["bash", REPO / "task-submit.sh", *args],
+        return subprocess.check_output(["bash", SRC / "task-submit.sh", *args],
                                        cwd=self.root, env=self.env, text=True, timeout=6)
 
     def test_only_one_daemon_can_replace_a_stale_pid(self):
@@ -29,7 +30,7 @@ if [[ "$1" == "$CI_TEST_ROOT/state/task-daemon.pid" && ! -e "$CI_TEST_ROOT/reade
 fi
 ''')
         wrapper.chmod(0o755)
-        command = ["bash", REPO / "task-daemon.sh"]
+        command = ["bash", SRC / "task-daemon.sh"]
         first = self.spawn(command)
         try:
             self.wait_for((self.root / "reader").exists)

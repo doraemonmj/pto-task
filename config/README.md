@@ -1,6 +1,7 @@
 # Installed configuration
 
-The installer creates this file automatically when it is missing:
+See [host settings](../docs/administration.md#host-settings) for common defaults.
+The installer creates the following file if it is missing.
 
 ```text
 /home/pypto-tools/pto-task/config/taskqueue.conf
@@ -56,8 +57,8 @@ The two policies share `app/schedulers/_core.sh`, which sources
 ordering, host admission, allocation validation, and atomic execution;
 selectable API-v2 modules only return scheduling decisions. `SCHEDULER_MODE` is
 a safe lowercase identifier resolved to a root-managed
-`app/schedulers/<mode>.sh`, not an arbitrary path. A new repository module is
-installed automatically by `setup.sh`; the leading-underscore files cannot be
+`app/schedulers/<mode>.sh`, not an arbitrary path. A new module in [`src/schedulers/`](../src/schedulers/) is
+installed automatically by `setup.sh`. The leading-underscore files cannot be
 selected as policies.
 
 `DEVICE_GROUPS` describes which cards share a communication domain (HCCS plane)
@@ -110,8 +111,9 @@ that server should keep additional eight-card jobs pending without blocking
 later smaller jobs. Automatic updates preserve the local configuration and do
 not enable this policy elsewhere.
 
-`USAGE_SAMPLING_ENABLED` defaults to `false`; set it to `true` and rerun
-`setup.sh` to install and enable the independent usage-sampling timer.
+`USAGE_SAMPLING_ENABLED` defaults to `false`. Set it to `true` and reload
+the daemon to enable [sampling inside allocated device jobs](../docs/monitoring.md#npu-usage-statistics).
+The standalone sampling timer is retired.
 
 Automatic updates default to off. Pass `--enable-auto-update` on each manual
 deployment to enable polling. The installer preserves `config/repo-auto-update.env`.

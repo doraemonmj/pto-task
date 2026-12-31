@@ -8,7 +8,8 @@ import subprocess
 import sys
 import time
 
-from test_ci_lifecycle import QueueFixture, REPO
+from queue_paths import REPO, SRC
+from test_ci_lifecycle import QueueFixture
 
 
 WORKLOAD = """
@@ -50,7 +51,7 @@ class StagingFixture(QueueFixture):
         with self.config.open("a") as f:
             f.write("MEMORY_BUDGET=16KiB\nMAX_STAGING_CONCURRENT=2\nUSAGE_SAMPLING_ENABLED=false\n")
         (self.root / "case.py").write_text(WORKLOAD)
-        self.cli = ["bash", str(REPO / "task-submit.sh")]
+        self.cli = ["bash", str(SRC / "task-submit.sh")]
         self.env["TASK_DEVICE"] = "stale"
         self.env["TASK_FREQ_MHZ"] = "stale"
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -374,7 +375,7 @@ with job.attach(job.manifest()['buffers']['input']) as weights:
                 TASK_STAGE_DIR=str(share),
                 TASK_STAGE_ROLE="device",
                 TASK_STAGE_BYTES="16384",
-                PYTHONPATH=str(REPO),
+                PYTHONPATH=str(SRC),
             ),
         )
         self.wait_for(lambda: (self.root / "reader-attached").exists())

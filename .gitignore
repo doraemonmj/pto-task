@@ -11,3 +11,9 @@ runtime/
 
 # 本地问题跟踪：含未修复漏洞的利用细节，不入库
 KNOWN_ISSUES.md
+
+# Python development and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

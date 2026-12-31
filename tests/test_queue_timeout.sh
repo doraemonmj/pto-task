@@ -109,7 +109,7 @@ if grep -Fq '任务不存在' "$TEST_ROOT/kill.out"; then exit 1; fi
 
 # A kill marker published between the daemon's kill scan and claim prevents launch.
 (
-    source "$REPO_DIR/schedulers/_core.sh"
+    source "$REPO_DIR/src/schedulers/_core.sh"
     KILL_DIR="$STATE_DIR/kill"
     RUNNING_DIR="$STATE_DIR/running"
     touch "$KILL_DIR/$kill_id"
@@ -222,7 +222,7 @@ if (( EUID == 0 )) && command -v setpriv >/dev/null && id nobody >/dev/null 2>&1
     chmod 755 "$TEST_ROOT"
     cp "$REPO_DIR/task-submit.sh" "$daemon_root/client.sh"
     mkdir -p "$daemon_root/schedulers"
-    cp "$REPO_DIR/schedulers/_task_ids.sh" "$daemon_root/schedulers/"
+    cp "$REPO_DIR/src/schedulers/_task_ids.sh" "$daemon_root/schedulers/"
     TASKQUEUE_CONF="$daemon_config" setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups \
         bash "$daemon_root/client.sh" --kill "$daemon_kill_id" > "$TEST_ROOT/foreign-kill.out"
     grep -Fq "已取消 (pending): $daemon_kill_id" "$TEST_ROOT/foreign-kill.out"
@@ -255,7 +255,7 @@ fi
 # A queued task gets its file owner's limit at dispatch. Use a short global
 # cap, and then grant that owner enough time to finish the very same workload.
 owner=$(id -un)
-source "$REPO_DIR/schedulers/_runtime_caps.sh"
+source "$REPO_DIR/src/schedulers/_runtime_caps.sh"
 parse_user_runtime_caps 'alice=3600,bob=0'
 valid_runtime_seconds 0008
 valid_runtime_seconds 0

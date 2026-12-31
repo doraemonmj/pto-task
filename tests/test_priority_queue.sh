@@ -86,8 +86,8 @@ EOF
 chmod 755 "$FAKE_BIN/stat"
 PATH="$FAKE_BIN:$PATH"
 
-# shellcheck source=../schedulers/_core.sh
-load_scheduler() { source "$REPO_DIR/schedulers/_core.sh"; }
+# shellcheck source=../src/schedulers/_core.sh
+load_scheduler() { source "$REPO_DIR/src/schedulers/_core.sh"; }
 load_scheduler
 
 NOW="$(printf '%(%s)T' -1)"
@@ -279,7 +279,7 @@ assert_eq "$OLD" "$(ordered_basenames)" "env sidecar is excluded"
 
 # Dispatch using the shipped backfill policy with an in-memory occupancy set
 # and a successful claim modelled by removing the pending file.
-source "$REPO_DIR/schedulers/backfill.sh"
+source "$REPO_DIR/src/schedulers/backfill.sh"
 any_device_in_use() { scheduler_devices_intersect "$1" "$BUSY_DEVICES"; }
 resolve_device_request() {
     scheduler_find_free_devices "$(device_request_count "$3")" "$4"
@@ -647,7 +647,7 @@ add_job() {
     )
 
     next_case
-    source "$REPO_DIR/schedulers/pool_aware_reservation.sh"
+    source "$REPO_DIR/src/schedulers/pool_aware_reservation.sh"
     add_job task_A 0 bob 400
     add_job task_B auto:4 bob 300 0,1,2,3
     add_job task_C 1,2 bob 200
@@ -725,7 +725,7 @@ SH
     assert_eq "$T1 $T2 $T3 $T4" "$(PRIORITY_TEST_MODE=1001:644 ordered_basenames)" "non-root ledger"
     assert_eq "$T1 $T2 $T3 $T4" "$(PRIORITY_TEST_MODE=0:664 ordered_basenames)" "writable ledger"
     (
-        source "$REPO_DIR/schedulers/pool_aware_reservation.sh"
+        source "$REPO_DIR/src/schedulers/pool_aware_reservation.sh"
         scheduler_schedule_tick
         assert_eq "$T4" "$STARTED" "reservations also respect the emergency barrier"
         printf 'DEVICE=auto:2\n' > "$PENDING_DIR/$T4"
@@ -783,7 +783,7 @@ SH
     assert_eq "$T1 $T2 $T3 $T4 $T5" "$(PRIORITY_AGING_SECONDS=0 ordered_basenames)" "all priority disabled"
     assert_eq "$T1 $T2 $T3 $T4 $T5" "$(PRIORITY_TEST_MODE=0:666 ordered_basenames)" "unsafe ledgers ignored"
     for policy in backfill pool_aware_reservation; do
-        source "$REPO_DIR/schedulers/$policy.sh"
+        source "$REPO_DIR/src/schedulers/$policy.sh"
         scheduler_schedule_tick
         assert_eq "$T5" "$STARTED" "$policy keeps the next emergency head ahead of smaller jobs"
         printf 'DEVICE=auto:2\n' > "$PENDING_DIR/$T5"

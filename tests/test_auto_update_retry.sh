@@ -15,7 +15,7 @@ FAKE_BIN="$TEST_ROOT/bin"
 mkdir -p "$APP_DIR" "$CONFIG_DIR" "$STATE_DIR/locks" "$STATE_DIR/pending" \
     "$STATE_DIR/running" "$LOGS_DIR" "$TMP_DIR" "$FAKE_BIN"
 chmod 1777 "$STATE_DIR/locks" "$STATE_DIR/pending"
-install -m 755 "$REPO_DIR/scripts/repo-auto-update-deploy.sh" \
+install -m 755 "$REPO_DIR/deploy/repo-auto-update-deploy.sh" \
     "$APP_DIR/pto-task-repo-update-deploy"
 install -m 666 /dev/null "$STATE_DIR/locks/update-reservation.lock"
 CONTROLLED_TARGET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

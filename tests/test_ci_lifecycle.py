@@ -10,9 +10,8 @@ import tempfile
 import time
 import unittest
 
+from queue_paths import SRC
 from task_ids import ID
-
-REPO = Path(__file__).resolve().parents[1]
 
 
 def fields(path):
@@ -92,7 +91,7 @@ class QueueFixture(unittest.TestCase):
         return process
 
     def start_daemon(self, **extra_env):
-        self.daemon = self.spawn(['bash', str(REPO / 'task-daemon.sh')], dict(self.env, **extra_env))
+        self.daemon = self.spawn(['bash', str(SRC / 'task-daemon.sh')], dict(self.env, **extra_env))
         self.wait_for(lambda: (self.state / 'task-daemon.pid').exists())
 
     def wait_for(self, predicate, timeout=10):
@@ -109,7 +108,7 @@ class QueueFixture(unittest.TestCase):
     def submit(self, command='sleep 60', ci=True, run=True):
         before = {p.name for directory in ('pending', 'running', 'done')
                   for p in (self.state / directory).iterdir() if ID.fullmatch(p.name)}
-        args = ['bash', str(REPO / 'task-submit.sh'), '--no-device', '--max-time', '0']
+        args = ['bash', str(SRC / 'task-submit.sh'), '--no-device', '--max-time', '0']
         if run:
             args.append('--run')
         args.append(command)
@@ -149,7 +148,7 @@ class CiLifecycleTests(QueueFixture):
 
         def enqueue(command):
             return subprocess.check_output(
-                ['bash', REPO / 'task-submit.sh', '--device', '0', '--max-time', '0', command],
+                ['bash', SRC / 'task-submit.sh', '--device', '0', '--max-time', '0', command],
                 cwd=self.root, env=self.env, timeout=5, text=True).strip()
 
         task = enqueue('touch started; sleep 20; touch overran')
@@ -211,7 +210,7 @@ class CiLifecycleTests(QueueFixture):
             'signal.signal(signal.SIGTERM, stop)\nprint("BEGIN", flush=True)\ntime.sleep(20)\n')
         self.start_daemon()
         task = subprocess.check_output(
-            ['bash', REPO / 'task-submit.sh', '--no-device', '--max-time', '1',
+            ['bash', SRC / 'task-submit.sh', '--no-device', '--max-time', '1',
              'exec /usr/bin/python3 late.py'], cwd=self.root, env=self.env, timeout=5, text=True).strip()
         result = self.done(task)
         self.assertEqual(result['EXIT_CODE'], '143')
@@ -387,7 +386,7 @@ class CiLifecycleTests(QueueFixture):
             marker.write_text('CANCEL_REASON=user_cancel\n')
             os.utime(marker, (1, 1))
             for _ in range(2):
-                result = subprocess.run(['bash', str(REPO / 'task-submit.sh'), '--kill', task],
+                result = subprocess.run(['bash', str(SRC / 'task-submit.sh'), '--kill', task],
                                         env=self.env, cwd=self.root, capture_output=True, text=True, timeout=7)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(marker.stat().st_mtime_ns, 1_000_000_000)

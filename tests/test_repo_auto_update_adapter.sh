@@ -17,14 +17,14 @@ EOF
 chmod 755 "$checkout/tests/verify_update_candidate.sh"
 
 VERIFY_MARKER="$TEST_ROOT/verified" REPO_AUTO_UPDATE_ADAPTER_MODE=verify \
-    bash "$REPO_DIR/scripts/repo-auto-update-adapter.sh" \
+    bash "$REPO_DIR/deploy/repo-auto-update-adapter.sh" \
     "$checkout" "$target" "$scratch"
 grep -Fqx verified "$TEST_ROOT/verified"
 
 if [[ "$(id -u)" -eq 0 ]]; then
     app="$TEST_ROOT/app"
     mkdir -p "$app"
-    cp "$REPO_DIR/scripts/repo-auto-update-adapter.sh" \
+    cp "$REPO_DIR/deploy/repo-auto-update-adapter.sh" \
         "$app/pto-task-repo-update-apply"
     cat > "$app/pto-task-repo-update-deploy" <<'EOF'
 #!/usr/bin/env bash

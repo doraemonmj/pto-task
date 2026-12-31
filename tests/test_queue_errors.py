@@ -9,9 +9,10 @@ import subprocess
 import unittest
 from unittest import mock
 
+from queue_paths import SRC
 import queue_errors
 import submit_limits
-from test_ci_lifecycle import QueueFixture, REPO
+from test_ci_lifecycle import QueueFixture
 
 
 JOB = "task_20261101_120000_1"
@@ -21,7 +22,7 @@ SUBMIT = ("--no-device", "--env", "TEST_TOKEN=private-value", "echo private-comm
 class QueueErrors(QueueFixture):
     def setUp(self):
         super().setUp()
-        self.cli = REPO / "task-submit.sh"
+        self.cli = SRC / "task-submit.sh"
         self.lock = self.state / "locks/update-reservation.lock"
         self.pending = self.state / "pending"
         self.policy = self.config.with_name("submit-limits.toml")
@@ -61,7 +62,7 @@ class QueueErrors(QueueFixture):
         for args in (("--timeout",), ("-t",), ("-c",), ("--",), ("-t", "bad", "--", "true")):
             with self.subTest(args=args):
                 proc = subprocess.run(
-                    ["bash", REPO / "npu_lock.sh", "0", *args], cwd=self.root,
+                    ["bash", SRC / "npu_lock.sh", "0", *args], cwd=self.root,
                     env=dict(self.env, TASKQUEUE_LOCK_STATE_DIR=str(self.state)),
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=1,
                 )
@@ -72,7 +73,7 @@ class QueueErrors(QueueFixture):
         for device in ("01", "1,", "0,01", "1,,2", "1\n2"):
             with self.subTest(device=device):
                 proc = subprocess.run(
-                    ["bash", REPO / "npu_lock.sh", device, "--", "true"], cwd=self.root,
+                    ["bash", SRC / "npu_lock.sh", device, "--", "true"], cwd=self.root,
                     env=dict(self.env, TASKQUEUE_LOCK_STATE_DIR=str(self.state)),
                     capture_output=True, timeout=2,
                 )
@@ -252,10 +253,10 @@ exit "$CHMOD_RESULT"
     def install_client(self):
         self.cli = self.root / "app/task-submit"
         self.cli.parent.mkdir()
-        shutil.copyfile(REPO / "task-submit.sh", self.cli)
+        shutil.copyfile(SRC / "task-submit.sh", self.cli)
         schedulers = self.cli.parent / "schedulers"
         schedulers.mkdir()
-        shutil.copy(REPO / "schedulers/_task_ids.sh", schedulers)
+        shutil.copy(SRC / "schedulers/_task_ids.sh", schedulers)
 
     def test_missing_id_helper_reports_incomplete_installation(self):
         self.install_client()
@@ -271,15 +272,15 @@ exit "$CHMOD_RESULT"
         self.assertIn(str(self.logs / "auto-update.log"), err)
         self.assertIn("--version", err)
         self.assertFalse(any(self.pending.iterdir()))
-        shutil.copy(REPO / "submit_limits.py", self.cli.parent)
+        shutil.copy(SRC / "submit_limits.py", self.cli.parent)
         self.assertIn("staging_store.py", self.fail_cli(*SUBMIT))
-        shutil.copy(REPO / "staging_store.py", self.cli.parent)
+        shutil.copy(SRC / "staging_store.py", self.cli.parent)
         self.assertIn("task_ids.py", self.fail_cli(*SUBMIT))
         self.assertFalse(any(self.pending.iterdir()))
 
     def test_missing_snapshot_during_policy_publish_is_not_a_policy_error(self):
         self.policy.touch()
-        result = subprocess.run(["python3", "-I", "-B", REPO / "submit_limits.py", "submit",
+        result = subprocess.run(["python3", "-I", "-B", SRC / "submit_limits.py", "submit",
                                  self.policy, self.state, JOB], env=self.env, cwd=self.root,
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 1)
@@ -290,7 +291,7 @@ exit "$CHMOD_RESULT"
     def test_incomplete_upgrade_preserves_original_io_error(self):
         self.install_client()
         for module in ("submit_limits.py", "staging.py", "staging_store.py", "task_ids.py", "task_identity.py"):
-            shutil.copy(REPO / module, self.cli.parent)
+            shutil.copy(SRC / module, self.cli.parent)
         self.policy.write_text("[default]\nenabled = true\n")
         user_dir = self.lock.parent / f"submit-{os.getuid()}"
         user_dir.touch()

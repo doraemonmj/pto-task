@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/scripts/live-reload.sh"
+source "$SCRIPT_DIR/deploy/live-reload.sh"
 TOOLS_ROOT="/home/pypto-tools"
 BIN_DIR="/usr/local/bin"
 

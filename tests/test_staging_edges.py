@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 
+import queue_paths  # Make the checkout modules importable.
 from test_staging import StagingFixture
 import task_staging as sdk
 from staging import memory_budget, memory_summary

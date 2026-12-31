@@ -9,6 +9,21 @@ fi
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEST_ROOT" "$REPO_DIR/runtime"' EXIT
 
+# Older installed updaters inspect this path in the candidate checkout.
+cmp "$REPO_DIR/pto-task.service" "$REPO_DIR/deploy/systemd/pto-task.service"
+for entry in task-submit.sh task-daemon.sh npu_lock.sh pypto-setup.sh; do
+    [[ -x "$REPO_DIR/$entry" && "$REPO_DIR/$entry" -ef "$REPO_DIR/src/$entry" ]]
+done
+
+# Keep setup device detection off the host, including on first install.
+mkdir -p "$TEST_ROOT/fake-bin"
+cat > "$TEST_ROOT/fake-bin/npu-smi" <<'EOF'
+#!/usr/bin/env bash
+exit 99
+EOF
+chmod 755 "$TEST_ROOT/fake-bin/npu-smi"
+export PATH="$TEST_ROOT/fake-bin:$PATH"
+
 TOOLS_ROOT="$TEST_ROOT/tools"
 BIN_DIR="$TEST_ROOT/bin"
 SBIN_DIR="$TEST_ROOT/sbin"
@@ -16,7 +31,7 @@ mkdir -p "$BIN_DIR" "$SBIN_DIR"
 touch "$BIN_DIR/task-submit" "$BIN_DIR/pypto-setup" "$BIN_DIR/npu-lock" \
     "$BIN_DIR/pto-taskqueue" "$SBIN_DIR/task-daemon"
 
-bash "$REPO_DIR/setup.sh" --tools-root "$TOOLS_ROOT" --bin-dir "$BIN_DIR" --sbin-dir "$SBIN_DIR"
+bash "$REPO_DIR/setup.sh" --non-interactive --tools-root "$TOOLS_ROOT" --bin-dir "$BIN_DIR" --sbin-dir "$SBIN_DIR"
 INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 
 [[ -L "$BIN_DIR/task-submit" && -L "$BIN_DIR/pto-task" && -L "$BIN_DIR/pypto-setup" ]]
@@ -25,6 +40,13 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 [[ "$(readlink -f "$BIN_DIR/pto-task")" == "$INSTALL_ROOT/app/task-submit" ]]
 [[ "$(readlink -f "$BIN_DIR/pypto-setup")" == "$INSTALL_ROOT/app/pypto-setup" ]]
 [[ -x "$INSTALL_ROOT/app/task-submit" ]]
+# Python modules stay siblings in app/ so isolated interpreters can import them.
+for module in "$REPO_DIR"/src/*.py; do
+    cmp "$module" "$INSTALL_ROOT/app/${module##*/}"
+done
+for unit in "$REPO_DIR"/deploy/systemd/*.{service,timer}; do
+    sed "s|/home/pypto-tools/pto-task|$INSTALL_ROOT|g" "$unit" | cmp - "$INSTALL_ROOT/app/${unit##*/}"
+done
 [[ -f "$INSTALL_ROOT/app/monitor.py" ]]
 [[ -f "$INSTALL_ROOT/app/queue_errors.py" ]]
 [[ -x "$INSTALL_ROOT/app/task_dev_client.py" ]]
@@ -45,6 +67,7 @@ grep -Fq 'Omit `--freq` by default' "$TEST_ROOT/full-skill"
 [[ -f "$INSTALL_ROOT/config/aic-frequencies.conf" ]]
 for client in task-submit pto-task; do
     "$BIN_DIR/$client" --help > "$TEST_ROOT/help"
+    grep -Fq -- '--devices "$TASK_DEVICE"' "$TEST_ROOT/help"
     grep -Fq -- '--priority boost' "$TEST_ROOT/help"
     grep -Fq -- '--priority unboost' "$TEST_ROOT/help"
     grep -Fq -- '--dev IMAGE' "$TEST_ROOT/help"
@@ -335,9 +358,6 @@ configured_values="$(bash -c 'source "$1"; printf "%s|%s|%s|%s|%s" \
 [[ "$configured_values" == '7|900|0,2,4|root|/opt/ptoas' ]]
 [[ "$(<"$INSTALL_ROOT/state/pending/sentinel")" == keep ]]
 
-bash "$REPO_DIR/tests/test_ptoas_option.sh"
-bash "$REPO_DIR/tests/test_device_policy.sh"
-
 # An administrator-selected legacy state path is prepared too, while the
 # complete unified installation tree continues to exist for application data.
 CUSTOM_TOOLS_ROOT="$TEST_ROOT/custom-tools"
@@ -380,13 +400,23 @@ done
 mkdir -p "$REPO_DIR/runtime/config" "$REPO_DIR/runtime/state/pending" "$REPO_DIR/runtime/state/locks" "$REPO_DIR/runtime/logs" "$REPO_DIR/runtime/tmp"
 install -m 666 /dev/null "$REPO_DIR/runtime/state/locks/update-reservation.lock"
 cat > "$REPO_DIR/runtime/config/taskqueue.conf" <<EOF
-STATE_DIR="$REPO_DIR/runtime/state"
-LOGS_DIR="$REPO_DIR/runtime/logs"
+# Leave STATE_DIR and LOGS_DIR unset to exercise source defaults.
 MAX_CONCURRENT=1
+MEMORY_BUDGET=13GiB
 EOF
 "$REPO_DIR/task-submit.sh" 'true' >/dev/null
 compgen -G "$REPO_DIR/runtime/state/pending/[0-9]???????????" >/dev/null
 "$REPO_DIR/task-submit.sh" --stats --days 1 >/dev/null
+(
+    cd "$TEST_ROOT"
+    "$REPO_DIR/src/task-submit.sh" --skill | cmp - "$REPO_DIR/skills/pto-task-operations/SKILL.md"
+    "$REPO_DIR/task-submit.sh" --skill staging | grep -F 'MEMORY_BUDGET=13GiB ' >/dev/null
+    "$REPO_DIR/task-submit.sh" --usage status | grep -Fq "$REPO_DIR/runtime/state/usage-report/"
+    python3 -I "$REPO_DIR/src/usage_monitor.py" publish
+    [[ -s "$REPO_DIR/runtime/state/usage-monitor.json" ]]
+    "$REPO_DIR/task-submit.sh" --usage-monitor --json >/dev/null
+    [[ ! -e "$REPO_DIR/src/runtime" ]]
+)
 
 # A daemon-provided lock state must override submitted configuration.
 mkdir -p "$TEST_ROOT/trusted-locks/locks" "$TEST_ROOT/evil-locks/locks"
@@ -421,20 +451,21 @@ fi
 [[ "$(stat -c %a "$TEST_ROOT/runtime-hardlink-target")" == 600 ]]
 
 # Retired standalone timers must never query hardware, even when enabled.
-mkdir -p "$TEST_ROOT/fake-bin"
-cat > "$TEST_ROOT/fake-bin/npu-smi" <<'EOF'
-#!/usr/bin/env bash
-exit 99
-EOF
-chmod 755 "$TEST_ROOT/fake-bin/npu-smi"
-USAGE_SAMPLING_ENABLED=true PATH="$TEST_ROOT/fake-bin:$PATH" \
-    bash "$REPO_DIR/pto-task-usage-sampler.sh"
+USAGE_SAMPLING_ENABLED=true bash "$REPO_DIR/src/pto-task-usage-sampler.sh"
 
 if bash "$REPO_DIR/tests/test_layout.sh" >/dev/null 2>&1; then
     echo 'error: layout test did not reject an existing source runtime' >&2
     exit 1
 fi
 
+# The local runner discovers these suites separately. Preserve the full
+# standalone invocation for callers that use this script as a smoke suite.
+if [[ "${1:-}" == --layout-only ]]; then
+    echo 'layout tests passed'
+    exit 0
+fi
+bash "$REPO_DIR/tests/test_ptoas_option.sh"
+bash "$REPO_DIR/tests/test_device_policy.sh"
 bash "$REPO_DIR/tests/test_auto_update_retry.sh"
 bash "$REPO_DIR/tests/test_deploy_upgrade_guard.sh"
 bash "$REPO_DIR/tests/test_eight_card_limit.sh"

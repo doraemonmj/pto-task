@@ -29,20 +29,20 @@ until_ok() {
     until "$@"; do (( SECONDS < end )) || { echo "timed out: $*" >&2; return 1; }; sleep 0.1; done
 }
 mkdir -p "$state"/{pending,running,done,locks,kill,fifo} "$tool"/{config,logs} "$app" \
-    "$root"/{bin,candidate/scripts}
+    "$root"/{bin,candidate/deploy}
 touch "$state/locks/update-reservation.lock"
 chmod 666 "$state/locks/update-reservation.lock"
-cp -r "$repo/schedulers" "$app/"
-cp "$repo"/{npu_lock.sh,daemon_log.py,monitor.py,task_ids.py,task_identity.py,queue_list.py,queue_wait.py,staging.py,staging_store.py,task_history.py} "$app/"
+cp -r "$repo/src/schedulers" "$app/"
+cp "$repo/src"/{npu_lock.sh,daemon_log.py,monitor.py,task_ids.py,task_identity.py,queue_list.py,queue_wait.py,staging.py,staging_store.py,task_history.py} "$app/"
 cp "$repo/task-daemon.sh" "$app/task-daemon"
 cp "$repo/task-submit.sh" "$app/task-submit"
 ln -s "$app/task-submit" "$root/bin/task-submit"
 cp "$repo"/{deploy.sh,pto-task.service} "$root/candidate/"
 mkdir -p "$app/lib" "$tool/tmp"
-cp "$repo/scripts/live-reload.sh" "$app/lib/"
-cp "$repo/scripts/repo-auto-update-deploy.sh" "$app/pto-task-repo-update-deploy"
+cp "$repo/deploy/live-reload.sh" "$app/lib/"
+cp "$repo/deploy/repo-auto-update-deploy.sh" "$app/pto-task-repo-update-deploy"
 chmod 1777 "$state/locks" "$state/pending"
-cp "$repo/scripts/live-reload.sh" "$root/candidate/scripts/"
+cp "$repo/deploy/live-reload.sh" "$root/candidate/deploy/"
 printf '%s\n' old-revision > "$app/.pto-task-release"
 cat > "$tool/config/taskqueue.conf" <<CONF
 STATE_DIR=$state
@@ -190,7 +190,7 @@ kill -0 "$payload"
 cp "$app/task-daemon" "$app/.good"
 printf 'if (\n' > "$app/.bad"
 mv -T "$app/.bad" "$app/task-daemon"
-source "$repo/scripts/live-reload.sh"
+source "$repo/deploy/live-reload.sh"
 test_reload() (
     exec {guard}<"$state/running/.dispatch-lock.env"
     flock -x "$guard"
@@ -259,7 +259,7 @@ start_test_installer() {
         flock -x "$dispatch_fd"
         lock_scheduler_install "$2"
         reload_installed_scheduler "$2" "$3"
-    ' _ "$repo/scripts/live-reload.sh" "$state/running" "$daemon" &
+    ' _ "$repo/deploy/live-reload.sh" "$state/running" "$daemon" &
     upgrade=$!
 }
 start_test_installer

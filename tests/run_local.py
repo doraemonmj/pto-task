@@ -60,14 +60,19 @@ def run(source, name, cmd):
         work = Path(tmp) / "src"
         # The installer layout test checks its recorded revision against Git.
         if name == "test_layout.sh":
-            subprocess.run(["git", "clone", "-q", "--local", "--no-checkout", ROOT, work], check=True)
+            # The standalone script also runs suites already discovered here.
+            cmd = [*cmd, "--layout-only"]
+            # TMPDIR may be on a different filesystem from the working tree.
+            subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout",
+                            ROOT, work], check=True)
         shutil.copytree(source, work, dirs_exist_ok=True, symlinks=True)
         env = dict(os.environ, TMPDIR=tmp, PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPATH=os.pathsep.join((str(work), str(work / "tests"))))
         for key in ("TASKQUEUE_CONF", "TASKQUEUE_DEVICE_POOL", "TASKQUEUE_DEVICE_CONF",
                     "TASKQUEUE_INSIDE", "GITHUB_ACTIONS"):
             env.pop(key, None)
-        return subprocess.run(cmd, cwd=work, env=env, stdout=subprocess.PIPE,
+        return subprocess.run(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace")
 
 
@@ -75,7 +80,9 @@ def run_group(source, jobs):
     failed = []
     for name, cmd in jobs:
         result = run(source, name, cmd)
-        if result.returncode:
+        if result.returncode == 77 and name.endswith(".sh"):
+            print(f"SKIP {name} {result.stdout.strip()}", flush=True)
+        elif result.returncode:
             failed.append(name)
             print(f"FAIL {name}\n{result.stdout}", flush=True)
         else:
@@ -104,7 +111,7 @@ def main():
         python = list(commands(source))
         if not shell or not python:
             parser.error("expected Python and shell tests")
-        # test_layout.sh also runs test_monitor*.py with fixed task IDs.
+        # Keep the monitor daemon fixture in the same group as shell daemons.
         serial = [job for job in python if job[0] == "test_monitor_daemon.py"]
         groups = [shell + serial] + [[job] for job in python if job not in serial]
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:

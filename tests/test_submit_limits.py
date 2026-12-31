@@ -9,10 +9,10 @@ import tempfile
 import unittest
 from unittest import mock
 
+from queue_paths import REPO
 import submit_limits
 from submit_limits import LimitExceeded, Limits, MINUTE, admit, count_submissions, reserve_submission
 
-REPO = Path(__file__).resolve().parents[1]
 USER = pwd.getpwuid(os.getuid()).pw_name
 
 

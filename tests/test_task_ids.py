@@ -4,14 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import time
 
+from queue_paths import SRC
 from task_ids import ID
-from test_ci_lifecycle import QueueFixture, REPO
+from test_ci_lifecycle import QueueFixture
 
 
 class TaskIds(QueueFixture):
     def cli(self, *args, code=0):
         p = subprocess.run(
-            ["bash", REPO / "task-submit.sh", *args], cwd=self.root, env=self.env,
+            ["bash", SRC / "task-submit.sh", *args], cwd=self.root, env=self.env,
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(p.returncode, code, p.stderr)
@@ -20,7 +21,7 @@ class TaskIds(QueueFixture):
     def reserve(self, generator):
         script = 'source "$1"; queue_new_id() { ' + generator + '; }; queue_reserve_id "$2" "$3"'
         return subprocess.run(
-            ["bash", "-c", script, "_", REPO / "schedulers/_task_ids.sh", self.state, self.logs],
+            ["bash", "-c", script, "_", SRC / "schedulers/_task_ids.sh", self.state, self.logs],
             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10,
         )
 
