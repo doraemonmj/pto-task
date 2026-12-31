@@ -142,6 +142,83 @@ class QueueFixture(unittest.TestCase):
 
 
 class CiLifecycleTests(QueueFixture):
+    def test_supervisor_loss_cancels_capped_job_and_releases_device(self):
+        with self.config.open('a') as config:
+            config.write('MAX_TIME_HARD_CAP=2\nMAX_CONCURRENT=2\n')
+        self.start_daemon()
+
+        def enqueue(command):
+            return subprocess.check_output(
+                ['bash', REPO / 'task-submit.sh', '--device', '0', '--max-time', '0', command],
+                cwd=self.root, env=self.env, timeout=5, text=True).strip()
+
+        task = enqueue('touch started; sleep 20; touch overran')
+        self.wait_for((self.root / 'started').exists)
+        record = fields(self.state / 'running' / task)
+        self.assertEqual(record['EFFECTIVE_MAX_TIME'], '2')
+        self.assertEqual(process_identity(record['TASK_PID'])[19], record['TASK_START_TICKS'])
+        supervisor = int(record['RUN_TASK_PID'])
+        self.assertEqual(process_identity(supervisor)[1], str(self.daemon.pid))
+        os.kill(supervisor, signal.SIGKILL)
+        following = enqueue('true')
+        result = self.done(task)
+        self.assertEqual(result['EXIT_CODE'], '137')
+        self.assertEqual(result['CANCEL_REASON'], 'supervisor_lost')
+        self.assertEqual(self.done(following)['EXIT_CODE'], '0')
+        self.assertFalse((self.root / 'overran').exists())
+
+    def test_reused_pid_is_not_a_task_session_after_restart(self):
+        other = self.spawn(['sleep', '60'])
+        _, task = self.submit('true', run=False)
+        pending = self.state / 'pending' / task
+        with pending.open('a') as record:
+            record.write(f'RUN_TASK_PID=99999999\nTASK_PID={other.pid}\nTASK_START_TICKS=0\n')
+        pending.rename(self.state / 'running' / task)
+        self.start_daemon()
+        self.assertEqual(self.done(task)['EXIT_CODE'], '137')
+        self.assertIsNone(other.poll())
+
+    def test_interactive_input_survives_writer_disconnect_without_orphan_keeper(self):
+        client, task = self.submit('read -r x; echo "$x" > first; read -r y; echo "$y" > second; sleep 30',
+                                   run=False)
+        self.assertEqual(client.wait(5), 0)
+        pending = self.state / 'pending' / task
+        pending.write_text(pending.read_text().replace('INTERACTIVE=0', 'INTERACTIVE=1'))
+        self.start_daemon()
+        pipe = self.state / 'fifo' / task
+        self.wait_for(pipe.is_fifo)
+        for name in ('first', 'second'):
+            with os.fdopen(os.open(pipe, os.O_RDWR | os.O_NONBLOCK), 'w') as writer:
+                writer.write(name + '\n')
+            path = self.root / name
+            self.wait_for(lambda: path.exists() and path.read_text().strip() == name)
+        supervisor = int(fields(self.state / 'running' / task)['RUN_TASK_PID'])
+        self.assertEqual(process_identity(supervisor)[1], str(self.daemon.pid))
+        children = Path(f'/proc/{supervisor}/task/{supervisor}/children').read_text().split()
+        os.kill(supervisor, signal.SIGKILL)
+        self.assertEqual(self.done(task)['CANCEL_REASON'], 'supervisor_lost')
+        self.assertFalse(pipe.exists())
+        for child in children:
+            try:
+                self.assertIn(process_identity(child)[0], ('Z', 'X'))
+            except FileNotFoundError:
+                pass
+
+    def test_term_handler_does_not_overwrite_utf8_timeout_notice(self):
+        (self.root / 'late.py').write_text(
+            'import os, signal, sys, time\n'
+            'def stop(*args):\n    os.write(1, b"1234567890123")\n    sys.exit(0)\n'
+            'signal.signal(signal.SIGTERM, stop)\nprint("BEGIN", flush=True)\ntime.sleep(20)\n')
+        self.start_daemon()
+        task = subprocess.check_output(
+            ['bash', REPO / 'task-submit.sh', '--no-device', '--max-time', '1',
+             'exec /usr/bin/python3 late.py'], cwd=self.root, env=self.env, timeout=5, text=True).strip()
+        result = self.done(task)
+        self.assertEqual(result['EXIT_CODE'], '143')
+        self.assertEqual(result['CANCEL_REASON'], 'device_timeout')
+        log = (self.logs / (task + '.log')).read_text(encoding='utf-8')
+        self.assertIn('BEGIN\n[taskqueue] 任务超时 (1s)，已自动终止\n1234567890123', log)
+
     def test_killed_pending_client_in_maintenance(self):
         client, task = self.submit('touch unexpected-start')
         metadata = fields(self.state / 'pending' / task)
@@ -188,11 +265,14 @@ class CiLifecycleTests(QueueFixture):
         client, task = self.submit(f'python3 {shlex.quote(str(script))}')
         self.wait_for(lambda: (self.root / 'child.pid').exists())
         child = int((self.root / 'child.pid').read_text())
+        other = self.spawn(['sleep', '60'], dict(self.env, TASKQUEUE_TASK_ID=task,
+                           TASKQUEUE_LOCK_STATE_DIR=str(self.state) + '-other'))
         client.kill()
         client.wait(timeout=5)
         result = self.done(task)
         self.assertNotEqual(result['EXIT_CODE'], '0')
         self.assertEqual(result['CANCEL_REASON'], 'client_lost')
+        self.assertIsNone(other.poll(), 'cancel crossed queue boundaries')
         self.assertTrue(not Path(f'/proc/{child}/stat').exists() or process_identity(child)[0] in ('Z', 'X'))
         completed = subprocess.run(['flock', '-n', str(self.root / 'resource.lock'), 'true'], timeout=2)
         self.assertEqual(completed.returncode, 0, 'resource lock leaked after cancellation')

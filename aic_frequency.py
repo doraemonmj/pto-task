@@ -196,13 +196,33 @@ def run_locked(driver, devices, freq, workload, state, cancelled=lambda: 0):
     return workload()
 
 
-def launch(path, value, assigned, owner, mode):
+def locked_devices(assigned):
     if os.geteuid() != 0:
         raise PermissionError("--freq requires the root task daemon")
     devices = assigned.split(",")
     if (not all(re.fullmatch(r"0|[1-9][0-9]{0,8}", d) for d in devices)
             or sorted(devices) != sorted(os.environ.get("NPU_LOCKED_DEVICE", "").split(","))):
         raise ValueError("frequency request does not match the device locks")
+    return list(map(int, devices))
+
+
+def recover_for_docker(assigned, program, *args):
+    # Only the daemon's Docker/sampler argv is passed here. Never read the
+    # workload or its environment on the host. Drop driver paths before exec.
+    devices = locked_devices(assigned)
+    state = recovery_dir(Path(os.environ["TASKQUEUE_LOCK_STATE_DIR"]))
+    env = {key: os.environ[key] for key in (
+        "TASKQUEUE_LOCK_STATE_DIR", "TASKQUEUE_TASK_ID", "NPU_LOCKED_DEVICE")}
+    env.update(PATH="/usr/bin:/bin", TASKQUEUE_INSIDE="1", TASK_DEVICE=assigned)
+
+    def execute():
+        os.execvpe(program, [program, *args], env)
+
+    return run_locked(A5Driver(), devices, None, execute, state)
+
+
+def launch(path, value, assigned, owner, mode):
+    devices = locked_devices(assigned)
     # Empty value means recover a previous job on behalf of the scheduler.
     # No permission to select a frequency is needed to restore defaults.
     freq = check(value, levels(path, 0, owner)) if value else None
@@ -248,10 +268,12 @@ def launch(path, value, assigned, owner, mode):
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
-    return run_locked(A5Driver(), list(map(int, devices)), freq, execute, state, lambda: cancelled)
+    return run_locked(A5Driver(), devices, freq, execute, state, lambda: cancelled)
 
 
 def main(action, path, *args):
+    if action == "recover-for-docker":
+        return recover_for_docker(path, *args)
     if action == "run":
         return launch(path, *args)
     try:

@@ -45,6 +45,13 @@ class SubmitterIdentityTests(unittest.TestCase):
         self.assertIn('FUTURE_FIELD=kept\n', self.path.read_text())
         self.assertEqual(self.path.read_text().count('SUBMIT_UID='), 1)
 
+    def test_submitted_process_identity_is_discarded(self):
+        keys = ('RUN_TASK_PID', 'RUN_TASK_START_TICKS', 'RUN_TASK_BOOT_ID',
+                'TASK_PID', 'TASK_START_TICKS', 'START_TIME', 'EFFECTIVE_MAX_TIME')
+        self.path.write_text(self.text + ''.join(f'{key}=12\n' for key in keys))
+        identity.freeze(self.path, '0')
+        self.assertNotIn('=12\n', self.path.read_text())
+
     def test_bad_uid_duplicate_or_mismatched_owner_is_rejected(self):
         for suffix in ('COMMAND=bad\0data\n', 'SUBMIT_USER=bad\0name\n', f'SUBMIT_UID={os.getuid()+1}\n', 'SUBMIT_UID=-1\n', 'SUBMIT_UID=\n',
                        f'SUBMIT_UID={os.getuid()}\nSUBMIT_UID={os.getuid()}\n',

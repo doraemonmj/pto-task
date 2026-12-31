@@ -268,6 +268,9 @@ Omitting it preserves access for all users. An empty `users=` denies everyone.
 The controller restores all allocated clocks before releasing ACL contexts.
 If a restore is interrupted, the next task using that device must restore the
 default policy under its lock before starting, even when it omits `--freq`.
+Docker auto-allocation prefers cards without pending restores. If recovery
+is required, the host controller finishes it before starting telemetry or
+the container. Failure leaves the marker in place and aborts the launch.
 
 ### Develop without holding cards
 

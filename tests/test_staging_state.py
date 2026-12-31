@@ -5,6 +5,7 @@ import fcntl
 import io
 import os
 import signal
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -59,6 +60,19 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.store.read_job(PARENT)["phase"], "STAGING")
         self.assertEqual(other.read_job(PARENT)["phase"], "WAIT_MEMORY")
         self.assertEqual(other.read_job(PARENT)["reserved"], 8192)
+
+    def test_detached_prepare_workers_are_scoped_to_the_stage_folder(self):
+        folder = self.store.directory(PARENT)
+        self.job.update(pid=99999999, ticks="1", run_uid=os.getuid(), boot=worker.BOOT)
+        with contextlib.ExitStack() as cleanup:
+            workers = []
+            for path in (folder, self.queue("second").directory(PARENT)):
+                env = dict(os.environ, TASKQUEUE_TASK_ID=PARENT, TASK_STAGE_DIR=str(path / "share"))
+                proc = cleanup.enter_context(subprocess.Popen(["sleep", "30"], env=env, start_new_session=True))
+                cleanup.callback(proc.kill)
+                workers.append(proc.pid)
+            found = [pid for pid, _ in worker.residual_workers(self.job, folder)]
+            self.assertEqual(found, workers[:1])
 
     def test_invalid_transitions_do_not_modify_state_or_timing(self):
         before = self.store.read_job(PARENT)
