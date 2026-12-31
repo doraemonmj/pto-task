@@ -45,6 +45,8 @@ def take(text, limit):
 
 def command_line(command, limit):
     text = clean(command).strip() or "—"
+    if text.startswith("exit 126 # --docker "):
+        text = text.removeprefix("exit 126 # ")
     match = re.fullmatch(r'npu-lock [0-9,]+ (?:-- bash )?-c "(.*)"', text)
     text = match[1] if match else re.sub(r"^npu-lock [0-9,]+ -- ", "", text)
     if limit < 4:

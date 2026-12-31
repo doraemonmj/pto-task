@@ -29,6 +29,7 @@ python3 -B -m unittest discover -s tests -p 'test_daemon_log.py'
 python3 -B -m unittest discover -s tests -p 'test_queue_wait.py'
 python3 -B -m unittest discover -s tests -p 'test_queue_list.py'
 python3 -B -m unittest discover -s tests -p 'test_queue_health.py'
+python3 -B -m unittest discover -s tests -p 'test_task_docker.py'
 bash tests/test_usage_install.sh
 bash tests/test_ptoas_option.sh
 bash tests/test_device_policy.sh

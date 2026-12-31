@@ -8,6 +8,11 @@ valid_runtime_seconds() {
     (( ${#seconds} <= 10 && seconds <= 4294967295 ))
 }
 
+# Unlike the host policy, an NPU container must always have a deadline.
+valid_docker_cap() {
+    valid_runtime_seconds "$1" && (( 10#$1 > 0 ))
+}
+
 # Shared by the daemon and task-submit --list. Publish only a fully parsed
 # list so a malformed hot reload cannot partially replace the active policy.
 parse_user_runtime_caps() {

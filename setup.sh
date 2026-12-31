@@ -472,9 +472,10 @@ install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_
 install_app_file "$SCRIPT_DIR/schedulers/_task_ids.sh" "$SCHEDULER_APP_DIR/_task_ids.sh" 644
 install_app_file "$SCRIPT_DIR/schedulers/_priority.sh" "$SCHEDULER_APP_DIR/_priority.sh" 644
 # Install dependencies before replacing the isolated Python entry points.
-for module in task_ids task_identity task_staging staging_store queue_wait task_history staging_worker staging_preload staging_scheduler staging queue_list submit_limits aic_frequency priority_boost; do
+for module in task_ids task_identity task_docker task_dev task_staging staging_store queue_wait task_history staging_worker staging_preload staging_scheduler staging queue_list submit_limits aic_frequency priority_boost; do
     install_app_file "$SCRIPT_DIR/$module.py" "$APP_DIR/$module.py" 644
 done
+install_app_file "$SCRIPT_DIR/task_dev_client.py" "$APP_DIR/task_dev_client.py" 755
 install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
 install_app_file "$SCRIPT_DIR/pypto-setup.sh" "$APP_DIR/pypto-setup" 755
 # Install the shared core after the library it sources, then policies, and

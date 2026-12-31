@@ -183,6 +183,74 @@ MAX_CONCURRENT_8_CARD_TASKS=1
 无法分离的 JIT 编译应说明限制，不要虚构 compile-only/run-only 参数。
 架构预检、npu-smi、DCMI、ACL 初始化仍须放在占卡作业内。
 
+### 开发容器按需用卡
+
+管理员启用后，普通用户在宿主机运行 `task-submit --dev my-image:v1`。
+每个宿主机 UID 可打开一个开发会话。多人可同时使用同一镜像，各有独立的容器和工作区。
+开发会话使用 CPU，不占 NPU，也不计入 `MAX_CONCURRENT`。没有空闲或总时长限制。
+在容器内编译、编辑、准备输入，只把需要设备的命令交给队列。
+
+```bash
+cd /workspace/project
+cmake --build build -j 8
+task-submit --device auto --run 'python test.py'
+task-submit --device auto --device-num 2 --max-time 600 --run '.venv/bin/python multi.py'
+```
+
+用卡从显式提交并拿到分配后开始。直接运行 `python test.py` 无法触发分配。
+开发容器通过专用 Unix 套接字把请求传给宿主机的原提交用户。队列统一排卡、
+加锁，按相同镜像和当前子目录启动临时计算容器。日志与退出码返回开发终端。
+即使计算命令处于空闲状态，分配的卡也保持独占。正常结束、取消或超时后，
+调度器确认计算容器已删除才允许复用这些卡。Docker 不可用时保留占用并重试。
+开发终端继续可用，输入 `exit` 关闭。原地升级调度器或重启接收新连接的服务时，
+已建立的开发会话和正在执行的命令可以继续。宿主机客户端退出或整个守护进程停止时
+会结束会话。会话监管进程异常退出后，服务会自动检查并清理遗留容器。
+
+需要断开 SSH 后继续使用时，在宿主机上用 `tmux` 保持开发客户端运行。
+例如执行 `tmux new -s npu-dev 'task-submit --dev my-image:v1'`，按 Ctrl+B 再按 D 分离。
+下次连接同一台宿主机后，运行 `tmux attach -t npu-dev` 返回原来的开发终端。
+
+容器内 `--run` 断连会取消等待中或执行中的任务。异步提交可省略 `--run`，
+再用 `task-submit --wait ID` 查收结果。支持 `--list`、`--devices`、`--status`、
+`--log`、`--why`、`--cancel`、`--kill`、`--timeout` 和 `--env KEY=VALUE`。
+计算容器没有提交套接字，无法再次排队。用卡命令默认 300 秒，取请求、用户、
+主机和容器限制中最短的正时限。`--max-time 0` 也受容器硬上限约束。
+限时任务从宿主机启动执行进程时计时，锁等待和容器启动也消耗时间。宿主机与容器
+使用同一截止时间。即使宿主机的监管进程全部退出，容器仍会按剩余时间终止命令。
+如果回收期间 Docker 服务不可用，重新分配卡还需等待服务恢复和清理确认。
+
+两个容器使用相同的 `/workspace`，它也是 `HOME`。将虚拟环境、代码和编译产物
+放在该目录下。可使用镜像内依赖或离线安装包。进程、临时环境变量和写在其他目录的
+内容各自独立。容器命令不会自动追加设备参数，需要物理分配列表时读取 `$TASK_DEVICE`。
+
+管理员在安装目录的 `config/taskqueue.conf` 配置本地镜像及工作区。例如
+
+```bash
+DOCKER_IMAGES="my-image:v1"
+DOCKER_WORKSPACE_ROOT="/srv/task-workspaces"
+DOCKER_MAX_TIME_HARD_CAP=3600
+DOCKER_ONLY=false
+```
+
+准备 `/srv/task-workspaces/<用户名>` 实体目录，归对应用户所有。工作区根目录及其
+所有上级目录归 root 所有，组和其他用户不可写，不经过软链接。镜像需有 `/bin/bash`，
+开发容器还需 `/usr/bin/python3`。限时任务的镜像需提供 GNU `/usr/bin/timeout`，
+并通过 `/proc/uptime` 读取宿主机启动时钟。建议固定镜像摘要。宿主机需要 Python 3.9+、
+`/usr/bin/docker`、本地 Docker 服务、`runc` 和已配置的 `ascend` 运行时。
+开发和计算容器都关闭网络，使用原用户 UID 和主组，不挂载 Docker 套接字。
+授予设备前，应在目标机验收运行时隔离和容器内的设备编号映射。
+
+配置镜像、工作区或强制策略后，排空队列再重启守护进程。容器硬上限必须为正整数，
+可用 SIGHUP 更新后续任务。镜像列表默认留空，禁用容器功能。
+`DOCKER_ONLY=true` 使普通任务默认使用首个镜像，拒绝旧客户端的宿主机执行请求。
+主机上的 root、独立 Docker 权限和直接访问设备的权限需另行管理，队列只能约束经它调度的任务。
+
+在宿主机也可直接运行 `task-submit --docker my-image:v1 --device auto --run 'python test.py'`。
+启用共享目录时从自己的工作区内提交，未配置目录时只使用镜像内容。
+一次性容器任务支持 `--no-device`、`-i --run` 和显式 `--env`、`--env-file`，
+保留 `ASCEND_`、`DOCKER_`、`NPU_`、`TASK_`、`TASKQUEUE_` 前缀。
+暂不支持 `--prepare`、`--memory`、`--freq` 和 `--ptoas`。
+
 ### 先准备权重再排卡
 
 先在实际执行机器上运行 `command -v pto-filepin && pto-filepin list`，核对发布路径中的模型版本、
