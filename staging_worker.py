@@ -93,14 +93,15 @@ def alive(j):
     return j.get("ticks") and j["boot"] == BOOT and identity(j["pid"]) == j["ticks"]
 
 
-def residual_workers(j):
+def residual_workers(j, folder):
     """A preparation helper can survive its leader, even in a new session."""
     if not j.get("ticks") or j["boot"] != BOOT:
         return
     # A recycled PID can now refer to another session. Only inspect exact
     # environment markers in that case.
     reused = identity(j["pid"]) not in (None, j["ticks"])
-    marker = os.fsencode("TASKQUEUE_TASK_ID=" + j["id"])
+    markers = {os.fsencode("TASKQUEUE_TASK_ID=" + j["id"]),
+               os.fsencode("TASK_STAGE_DIR=" + str(folder / "share"))}
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             if proc.stat().st_uid != j["run_uid"]:
@@ -109,8 +110,8 @@ def residual_workers(j):
             ticks = identity(pid)
             if not ticks or int(ticks) < int(j["ticks"]):
                 continue
-            if (not reused and os.getsid(pid) == j["pid"]) or marker in (proc / "environ").read_bytes().split(
-                b"\0"
+            if (not reused and os.getsid(pid) == j["pid"]) or markers.issubset(
+                (proc / "environ").read_bytes().split(b"\0")
             ):
                 if identity(pid) == ticks:
                     yield pid, ticks
@@ -151,7 +152,7 @@ def workers_stopped(j, folder, age, grace, cleanup_grace=None):
             except ProcessLookupError:
                 pass
         return False
-    leftover = list(residual_workers(j))
+    leftover = list(residual_workers(j, folder))
     if leftover:
         for pid, ticks in leftover:
             try:

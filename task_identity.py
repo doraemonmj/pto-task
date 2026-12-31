@@ -73,8 +73,12 @@ def freeze(path, device):
     replace_device = device not in ('', 'none')
     if replace_device and not re.fullmatch(r'[0-9]+(,[0-9]+)*', device):
         raise ValueError('invalid resolved device assignment')
+    # The daemon will append these fields after claim. A submitted copy
+    # must never select a process for cancellation or orphan recovery.
+    private = (b'SUBMIT_UID=', b'RUN_TASK_PID=', b'RUN_TASK_START_TICKS=', b'RUN_TASK_BOOT_ID=',
+               b'TASK_PID=', b'TASK_START_TICKS=', b'START_TIME=', b'EFFECTIVE_MAX_TIME=')
     data = b''.join(line for line in lines
-                    if not line.startswith(b'SUBMIT_UID=')
+                    if not line.startswith(private)
                     and not (replace_device and line.startswith(b'DEVICE=')))
     data += ('SUBMIT_UID=' + str(uid) + '\n').encode('ascii')
     if replace_device:

@@ -593,11 +593,12 @@ reload_runtime_config() {
 # 剩下从 state 开始：state(1) ppid(2) pgrp(3) session(4) ...
 session_pids() {
     local sid="$1" p line
+    [[ "$sid" =~ ^[1-9][0-9]*$ ]] || return 0
     for p in /proc/[0-9]*; do
         { read -r line < "$p/stat"; } 2>/dev/null || continue
         line="${line##*) }"
         set -- $line
-        [ "$4" = "$sid" ] && printf '%s ' "${p#/proc/}"
+        [[ "$4" == "$sid" && "$1" != Z && "$1" != X ]] && printf '%s ' "${p#/proc/}"
         set --
     done
 }
@@ -628,7 +629,10 @@ marked_pids() {
     local task_id="$1" f p out=""
     # 只有完整任务 ID 或旧版数字标记才能参与进程匹配。
     [[ "$task_id" =~ ^${QUEUE_TASK_ID_PATTERN}$ || "$task_id" =~ ^task_[0-9_]+$ ]] || return 0
-    for f in $(grep -lsz -- "^TASKQUEUE_TASK_ID=${task_id}\$" /proc/[0-9]*/environ 2>/dev/null); do
+    for f in $(grep -lFzx -- "TASKQUEUE_TASK_ID=$task_id" /proc/[0-9]*/environ 2>/dev/null); do
+        # Task IDs are local to a queue. Check the forced state path only
+        # for matching processes, keeping the full /proc scan batched.
+        grep -qFzx -- "TASKQUEUE_LOCK_STATE_DIR=$STATE_DIR" "$f" 2>/dev/null || continue
         p="${f#/proc/}"
         p="${p%/environ}"
         [ "$p" = "$$" ] && continue   # daemon 自己不带 marker，纯属防御
@@ -741,7 +745,7 @@ FINISH_TIME=$(date -Iseconds)
 EXIT_CODE=$exit_code
 EOF
     append_lifecycle_result "$task_id" "$result_file" || return 1
-    [ -f "$LOGS_DIR/${task_id}.log" ] && echo "[taskqueue] 任务被中断（daemon 停止或重启）" >> "$LOGS_DIR/${task_id}.log"
+    [ -f "$LOGS_DIR/${task_id}.log" ] && echo "[taskqueue] 任务被中断（监管进程已退出）" >> "$LOGS_DIR/${task_id}.log"
     chmod 644 "$result_file" && mv -f "$result_file" "$DONE_DIR/$task_id" || return 1
     rm -f "$rf" "$RUNNING_DIR/${task_id}.env" "$FIFO_DIR/${task_id}" "$LOGS_DIR/${task_id}.sh"
 }
@@ -749,16 +753,53 @@ EOF
 # A supervisor can outlive the previous daemon while sweeping workers or
 # committing the result. Authenticate reparented processes across restart.
 owner_alive() {
-    local pid="$1" rf="$2" line ticks boot
+    local pid="$1" rf="$2" line metadata
     local -a fields
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
     { IFS= read -r line < "/proc/$pid/stat"; } 2>/dev/null || return 1
     read -ra fields <<< "${line##*) }"
     [[ "${fields[0]:-Z}" != Z && "${fields[0]:-X}" != X ]] || return 1
-    [[ "${fields[1]:-}" != "$$" ]] || return 0
-    ticks=$(read_field RUN_TASK_START_TICKS "$rf") || return 1
-    boot=$(read_field RUN_TASK_BOOT_ID "$rf") || return 1
-    [[ "$boot" == "$HOST_BOOT_ID" && -n "$ticks" && "${fields[19]:-}" == "$ticks" ]]
+    # This is on the polling path for every allocation. Read both fields
+    # without forking a pair of command substitutions per task and tick.
+    { metadata=$(<"$rf"); } 2>/dev/null || return 1
+    metadata=$'\n'"$metadata"$'\n'
+    if [[ "$metadata" != *$'\nRUN_TASK_START_TICKS='* ]]; then
+        # Compatibility with supervisors started before identity tracking.
+        [[ "${fields[1]:-}" == "$$" ]]
+        return
+    fi
+    [[ -n "${fields[19]:-}" &&
+       "$metadata" == *$'\nRUN_TASK_START_TICKS='"${fields[19]}"$'\n'* &&
+       "$metadata" == *$'\nRUN_TASK_BOOT_ID='"$HOST_BOOT_ID"$'\n'* ]]
+}
+
+# A session may still have workers after its leader exits. Keep its SID
+# unless the boot changed or the leader PID now belongs to another process.
+task_session() {
+    local rf="$1" pid boot ticks line
+    local -a fields
+    # A daemon crash can leave an unsealed submitter-owned claim. Only a
+    # daemon-owned record can authorize signalling an entire session.
+    [[ -O "$rf" && ! -L "$rf" ]] || return 1
+    pid=$(read_field TASK_PID "$rf") || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    boot=$(read_field RUN_TASK_BOOT_ID "$rf")
+    [[ -z "$boot" || "$boot" == "$HOST_BOOT_ID" ]] || return 1
+    ticks=$(read_field TASK_START_TICKS "$rf")
+    if [[ -n "$ticks" ]] && { IFS= read -r line < "/proc/$pid/stat"; } 2>/dev/null; then
+        read -ra fields <<< "${line##*) }"
+        [[ "${fields[19]:-}" == "$ticks" ]] || return 1
+    fi
+    printf '%s' "$pid"
+}
+
+leader_alive() {
+    local pid="$1" ticks="${2:-}" line
+    local -a fields
+    [[ -n "$pid" ]] && { IFS= read -r line < "/proc/$pid/stat"; } 2>/dev/null || return 1
+    read -ra fields <<< "${line##*) }"
+    [[ "${fields[0]:-Z}" != Z && "${fields[0]:-X}" != X &&
+       ( -z "$ticks" || "${fields[19]:-}" == "$ticks" ) ]]
 }
 
 reconcile_running() {
@@ -772,9 +813,10 @@ reconcile_running() {
             log "reconcile: $task_id supervisor $owner still active"
             continue
         fi
-        tpid=$(read_field TASK_PID "$rf")
-        if [ -n "$tpid" ] && kill -0 "$tpid" 2>/dev/null; then
-            log "reconcile: $task_id still alive (pid=$tpid), leaving as-is"
+        tpid=$(task_session "$rf")
+        if leader_alive "$tpid"; then
+            [[ -z "$owner" ]] || request_task_cancel "$task_id" supervisor_lost
+            log "reconcile: $task_id still alive (pid=$tpid)"
         else
             log "reconcile: $task_id orphaned (pid=${tpid:-none} dead), sweeping + finalizing"
             sweep_task "$task_id" "${tpid:-0}" reconcile
@@ -825,16 +867,15 @@ run_task() {
     # 写在函数第一行而不是与 TASK_PID 并排：这样连"run_task 在 exec 出 leader
     # 之前就挂掉"的窗口也被覆盖——那种 running 文件没有 TASK_PID，旧逻辑会永远
     # 跳过它，设备再也回不来。
-    if ! echo "RUN_TASK_PID=$BASHPID" >> "$RUNNING_DIR/$task_id"; then
-        log "cannot register supervisor for $task_id, refusing launch"
-        return 1
-    fi
-    # Monitor-only identity: a recycled PID must not authenticate an allocation.
+    # A recycled PID must not authenticate an allocation.
     # /proc stat's comm field can contain spaces/parentheses; split after it.
     local monitor_proc_stat monitor_proc_fields
-    if IFS= read -r monitor_proc_stat < "/proc/$BASHPID/stat"; then
-        read -ra monitor_proc_fields <<< "${monitor_proc_stat##*) }"
-        printf 'RUN_TASK_START_TICKS=%s\nRUN_TASK_BOOT_ID=%s\n' "${monitor_proc_fields[19]}" "$HOST_BOOT_ID" >> "$RUNNING_DIR/$task_id"
+    if ! IFS= read -r monitor_proc_stat < "/proc/$BASHPID/stat" ||
+       ! read -ra monitor_proc_fields <<< "${monitor_proc_stat##*) }" ||
+       ! printf 'RUN_TASK_START_TICKS=%s\nRUN_TASK_BOOT_ID=%s\nRUN_TASK_PID=%s\n' \
+         "${monitor_proc_fields[19]}" "$HOST_BOOT_ID" "$BASHPID" >> "$RUNNING_DIR/$task_id"; then
+        log "cannot register supervisor for $task_id, refusing launch"
+        return 1
     fi
 
     parse_task_file "$RUNNING_DIR/$task_id"
@@ -848,7 +889,7 @@ run_task() {
     fi
     if [[ -n "$DOCKER_IMAGE" ]]; then
         [[ "$docker_devices" != none ]] || docker_devices=""
-        if [[ -n "$FREQ_MHZ" || "${5:-}" == recover || -f "$STAGE_DIR/children/$task_id" ||
+        if [[ -n "$FREQ_MHZ" || -f "$STAGE_DIR/children/$task_id" ||
               ",${DOCKER_IMAGES:-}," != *",$DOCKER_IMAGE,"* ||
               ( "$DEVICE" != "$docker_devices" && !( "$DEVICE" == none && -z "$docker_devices" ) ) ||
               ( -n "$docker_devices" && ! "$docker_devices" =~ ^[0-9]+(,[0-9]+)*$ ) ]]; then
@@ -1019,6 +1060,11 @@ run_task() {
     # The outer lock owns the allocation. Legacy nested calls inherit it.
     local exec_cmd="bash '$task_script'"
     local -a sampler=() docker_command=()
+    local cann=/usr/local/Ascend/cann driver=/usr/local/Ascend/driver/lib64
+    local -a frequency_controller=(
+        /usr/bin/env ASCEND_HOME_PATH="$cann" ASCEND_OPP_PATH="$cann/opp" ASCEND_AICPU_PATH="$cann"
+        LD_LIBRARY_PATH="$cann/lib64:$cann/lib64/plugin/opskernel:$cann/lib64/plugin/nnengine:$driver:$driver/common:$driver/driver"
+        /usr/bin/python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py")
     if [[ "$launch_mode" == docker ]]; then
         docker_command=(/usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_docker.py" run
             "$STATE_DIR" "$task_id" "$docker_devices" "$DOCKER_IMAGES" "${DOCKER_WORKSPACE_ROOT:-}")
@@ -1043,8 +1089,14 @@ run_task() {
                 fi ;;
         esac
         if [[ "$launch_mode" == docker ]]; then
-            docker_command=(/bin/bash "$SCRIPT_DIR/npu_lock.sh" "$docker_devices" --timeout 0 --
-                "${sampler[@]}" "${docker_command[@]}")
+            local -a docker_lock=(/bin/bash "$SCRIPT_DIR/npu_lock.sh" "$docker_devices" --timeout 0 --)
+            if [[ "${5:-}" == recover ]]; then
+                # As with a native recovery, only the controller may enter a
+                # marked lock. Restore before the sampler or Docker can start.
+                docker_lock=(/usr/bin/env -u TASKQUEUE_INSIDE "${docker_lock[@]}"
+                    "${frequency_controller[@]}" recover-for-docker "$docker_devices")
+            fi
+            docker_command=("${docker_lock[@]}" "${sampler[@]}" "${docker_command[@]}")
         elif [[ "$launch_mode" == frequency ]]; then
             # The privileged wrapper takes the lock before starting the sampler.
             exec_cmd="${sample_cmd:-$exec_cmd}"
@@ -1056,25 +1108,26 @@ run_task() {
     fi
 
     local task_log="$LOGS_DIR/${task_id}.log"
-    if ! touch "$task_log" || ! chmod 644 "$task_log"; then
+    # Truncate once. The watchdog and workload write through independent
+    # descriptors, so every writer must append, including TERM handlers.
+    if ! : > "$task_log" || ! chmod 644 "$task_log"; then
         rm -f -- "$task_script"
         write_reject "$task_id" "error: cannot create task log"
         return 1
     fi
 
-    # 交互式 stdin: 创建 FIFO 供客户端写入
+    # Linux allows opening a FIFO read/write. Keep its writer alive through
+    # stdin itself, so no sleep process can outlive a killed supervisor.
     local fifo_path="$FIFO_DIR/$task_id"
-    local stdin_src="/dev/null"
-    local fifo_keeper_pid=""
     if [[ "$INTERACTIVE" == "1" ]]; then
-        mkfifo "$fifo_path" 2>/dev/null
-        chmod 666 "$fifo_path" 2>/dev/null
-        # keeper: 持有写端防止任务进程在无客户端时收到 EOF
-        # 客户端连接后 keeper 和客户端共同持有写端；客户端断开后 keeper 仍保持
-        sleep infinity > "$fifo_path" &
-        fifo_keeper_pid=$!
-        stdin_src="$fifo_path"
-        log "interactive: fifo=$fifo_path keeper=$fifo_keeper_pid"
+        if ! mkfifo -m 666 "$fifo_path" || ! exec 0<>"$fifo_path"; then
+            rm -f -- "$task_script"
+            write_reject "$task_id" "error: cannot open interactive FIFO"
+            return 1
+        fi
+        log "interactive: fifo=$fifo_path"
+    else
+        exec 0</dev/null
     fi
 
     local start_iso; start_iso=$(date -Iseconds)
@@ -1093,21 +1146,19 @@ run_task() {
             # No submitted variables or shell text enter the host Docker client.
             setsid /usr/bin/env -i PATH=/usr/bin:/bin TASKQUEUE_INSIDE=1 \
                 TASKQUEUE_LOCK_STATE_DIR="$STATE_DIR" TASKQUEUE_TASK_ID="$task_id" TASK_DEVICE="$docker_devices" \
-                "${docker_command[@]}" "$docker_deadline" < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
+                "${docker_command[@]}" "$docker_deadline" <&0 >> "$task_log" 2>&1 4>&- 5<&- &
             ;;
         frequency)
             # The daemon's lock and HAL process receive only trusted settings.
             # Pass the workload separately on fd 3, leaving interactive stdin intact.
-            local cann=/usr/local/Ascend/cann driver=/usr/local/Ascend/driver/lib64 stage_role=""
+            local stage_role=""
             [[ ! -f "$STAGE_DIR/children/$task_id" ]] || stage_role=device
             setsid /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root \
                 TASKQUEUE_LOCK_STATE_DIR="$STATE_DIR" TASKQUEUE_TASK_ID="$task_id" TASK_STAGE_ROLE="$stage_role" \
                 /bin/bash "$SCRIPT_DIR/npu_lock.sh" "$DEVICE" --timeout 0 -- \
-                /usr/bin/env ASCEND_HOME_PATH="$cann" ASCEND_OPP_PATH="$cann/opp" ASCEND_AICPU_PATH="$cann" \
-                LD_LIBRARY_PATH="$cann/lib64:$cann/lib64/plugin/opskernel:$cann/lib64/plugin/nnengine:$driver:$driver/common:$driver/driver" \
-                /usr/bin/python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py" run "$CONFIG_DIR/aic-frequencies.conf" \
+                "${frequency_controller[@]}" run "$CONFIG_DIR/aic-frequencies.conf" \
                 "$FREQ_MHZ" "$DEVICE" "$SUBMIT_USER" "$TASK_EXECUTION_MODE" \
-                3< <(printf '%s\0' "$exec_cmd" "${env_args[@]}") < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
+                3< <(printf '%s\0' "$exec_cmd" "${env_args[@]}") <&0 >> "$task_log" 2>&1 4>&- 5<&- &
             ;;
         HwHiAiUser)
             # 保留提交用户 UID，HwHiAiUser 只提供 NPU 访问权限。
@@ -1126,19 +1177,25 @@ run_task() {
                 group_csv="${user_groups// /,}"
                 setsid setpriv --reuid "$SUBMIT_USER" --regid "$primary_gid" \
                     --groups "$group_csv" -- env "${env_args[@]}" /bin/bash -c "$exec_cmd" \
-                    < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
+                    <&0 >> "$task_log" 2>&1 4>&- 5<&- &
             else
-                setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
+                setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" <&0 >> "$task_log" 2>&1 4>&- 5<&- &
             fi
             ;;
         root)
             log "exec: $task_id configured for root execution (submitted by $SUBMIT_USER)"
-            setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
+            setsid env "${env_args[@]}" /bin/bash -c "$exec_cmd" <&0 >> "$task_log" 2>&1 4>&- 5<&- &
             ;;
     esac
     local task_pid=$!
-    echo "TASK_PID=$task_pid" >> "$RUNNING_DIR/$task_id"
-    echo "START_TIME=$start_iso" >> "$RUNNING_DIR/$task_id"
+    exec 0</dev/null
+    local leader_stat
+    local -a leader_fields=()
+    if { IFS= read -r leader_stat < "/proc/$task_pid/stat"; } 2>/dev/null; then
+        read -ra leader_fields <<< "${leader_stat##*) }"
+    fi
+    printf 'TASK_START_TICKS=%s\nTASK_PID=%s\nSTART_TIME=%s\n' \
+        "${leader_fields[19]:-}" "$task_pid" "$start_iso" >> "$RUNNING_DIR/$task_id"
 
     # A later config reload must not change the deadline shown for a live task.
     printf 'EFFECTIVE_MAX_TIME=%s\n' "$effective_max_time" >> "$RUNNING_DIR/$task_id"
@@ -1155,13 +1212,13 @@ run_task() {
         coproc TASK_TIMER {
             IFS= read -r -t "$effective_max_time"
             (( $? > 128 )) || exit 0
-            if kill -0 "$task_pid" 2>/dev/null; then
+            if leader_alive "$task_pid" "${leader_fields[19]:-}"; then
                 request_task_cancel "$task_id" device_timeout
                 echo "[taskqueue] 任务超时 (${effective_max_time}s)，已自动终止" >> "$task_log"
                 kill -TERM -- -"$task_pid" 2>/dev/null
                 IFS= read -r -t 3
                 (( $? > 128 )) || exit 0
-                kill -0 "$task_pid" 2>/dev/null && kill -KILL -- -"$task_pid" 2>/dev/null
+                leader_alive "$task_pid" "${leader_fields[19]:-}" && kill -KILL -- -"$task_pid" 2>/dev/null
             fi
         }
         watchdog_pid=$!
@@ -1202,11 +1259,6 @@ run_task() {
         done
     fi
 
-    # 清理 FIFO 和 keeper
-    if [[ -n "$fifo_keeper_pid" ]]; then
-        kill "$fifo_keeper_pid" 2>/dev/null
-        wait "$fifo_keeper_pid" 2>/dev/null
-    fi
     rm -f "$fifo_path"
     rm -f "$task_script"
 
@@ -1538,7 +1590,7 @@ cleanup() {
         case "$task_file" in *.env) continue;; esac
         local tpid task_id
         task_id=$(basename "$task_file")
-        tpid=$(read_field TASK_PID "$task_file")
+        tpid=$(task_session "$task_file")
         [ -n "$tpid" ] && kill -TERM -- -"$tpid" 2>/dev/null
         kill -TERM $(task_pids "$task_id" "$tpid") 2>/dev/null
     done
@@ -1686,11 +1738,10 @@ reap_orphans() {
             continue
         fi
         # owner 为空 = 旧 daemon 写下的 running 文件，退回只看 leader 的旧判据。
-        tpid=$(read_field TASK_PID "$rf")
-        if [ -n "$tpid" ] && kill -0 "$tpid" 2>/dev/null; then
-            # The supervisor owns the timeout pipe. A surviving Docker client
-            # cannot enforce the allocation cap on its own.
-            if [[ -n "$owner" && -f "$RUNNING_DIR/.docker-$task_id.env" ]]; then
+        tpid=$(task_session "$rf")
+        if leader_alive "$tpid"; then
+            # The supervisor owns the timeout pipe for every launch mode.
+            if [[ -n "$owner" && ! -f "$KILL_DIR/$task_id" ]]; then
                 request_task_cancel "$task_id" supervisor_lost
             fi
             unset 'REAP_SEEN[$task_id]'
@@ -1778,7 +1829,7 @@ process_kills() {
         fi
 
         local task_pid
-        task_pid=$(read_field TASK_PID "$RUNNING_DIR/$task_id")
+        task_pid=$(task_session "$RUNNING_DIR/$task_id")
 
         if [ -z "$task_pid" ]; then
             log "kill: $task_id has no TASK_PID yet, will retry"
@@ -1787,7 +1838,7 @@ process_kills() {
 
         # Keep the reason until run_task finishes sweeping descendants and
         # writes done. Removing it when the leader exits loses that reason.
-        if ! kill -0 "$task_pid" 2>/dev/null; then
+        if ! leader_alive "$task_pid"; then
             continue
         fi
 
@@ -1952,8 +2003,8 @@ done
 for task_file in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
     [ -f "$task_file" ] || continue
     case "$task_file" in *.env) continue;; esac
-    tpid=$(read_field TASK_PID "$task_file")
-    [ -n "$tpid" ] && kill -0 "$tpid" 2>/dev/null && kill -9 -- -"$tpid" 2>/dev/null
+    tpid=$(task_session "$task_file")
+    leader_alive "$tpid" && kill -9 -- -"$tpid" 2>/dev/null
 done
 
 log "task-daemon stopped"

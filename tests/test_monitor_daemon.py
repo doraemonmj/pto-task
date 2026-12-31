@@ -136,6 +136,8 @@ class DaemonMonitorTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)['boot_id'], boot)
                 release_wait.touch()
                 wait_snapshot(lambda v: v['status'] == 'ok' and v['scheduler']['running_tasks'] == 0)
+                for task_id in ('task_01', 'task_02'):
+                    self.assertIn('EXIT_CODE=0', (queue / 'done' / task_id).read_text().splitlines())
                 (queue / 'available_devices').write_text('5,9,12\n')
                 with (config / 'taskqueue.conf').open('a') as conf:
                     conf.write('MAX_CONCURRENT=2\n')

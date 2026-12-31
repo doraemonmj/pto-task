@@ -641,6 +641,61 @@ class DockerQueue(QueueFixture):
         return path.read_text() if path.exists() else ""
 
     @unittest.skipIf(os.getuid() == 0, "requires ordinary submitter")
+    def test_docker_only_prefers_clean_cards_then_recovers_under_lock(self):
+        with self.config.open("a") as config:
+            config.write("DOCKER_ONLY=true\n")
+        marker = self.state / "locks/aic-frequency/.aic-restore-2"
+        marker.parent.mkdir()
+        marker.touch()
+        # Mock only the driver and root check in the private application.
+        (self.app / "aic_frequency.py").write_text(f"""
+import fcntl, os, runpy, sys
+from unittest.mock import Mock
+scope = runpy.run_path({str(REPO / 'aic_frequency.py')!r})
+assert 'SECRET' not in os.environ and 'DOCKER_HOST' not in os.environ
+driver = Mock()
+driver.acl.aclInit.return_value = driver.acl.aclrtSetDevice.return_value = 0
+driver.acl.aclFinalize.return_value = driver.acl.aclrtResetDevice.return_value = 0
+def adjust(device, freq=None):
+    assert device == 2 and freq is None
+    with open({str(self.state / 'locks/npu_device_2.lock')!r}) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('locked restore', flush=True)
+        else:
+            raise AssertionError('unlocked restore')
+    if os.path.exists({str(self.root / 'fail-restore')!r}):
+        raise RuntimeError('failed restore')
+driver.adjust.side_effect = adjust
+scope['main'].__globals__['A5Driver'] = lambda: driver
+os.geteuid = lambda: 0
+try:
+    sys.exit(scope['main'](*sys.argv[1:]))
+except RuntimeError as exc:
+    print(exc)
+    sys.exit(125)
+""")
+        self.start()
+        failure = self.root / "fail-restore"
+        failure.touch()
+        failed = self.cli("--device", "2", "touch host-command")
+        self.assertEqual(self.done(failed)["EXIT_CODE"], "125")
+        self.assertIn("failed restore", self.read_log(failed))
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.root / "creator").exists())
+        clean = self.done(self.cli("--device", "auto", "true"))
+        self.assertEqual((clean["DEVICE"], clean["EXIT_CODE"]), ("5", "23"))
+        self.assertTrue(marker.exists())
+        failure.unlink()
+        both = self.cli("--device", "auto", "--device-num", "2", "touch host-command")
+        self.assertEqual(self.done(both)["EXIT_CODE"], "23", self.read_log(both))
+        log = self.read_log(both)
+        self.assertLess(log.index("locked restore"), log.index("container output"))
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.root / "host-command").exists())
+
+    @unittest.skipIf(os.getuid() == 0, "requires ordinary submitter")
     def test_orphan_recovered_before_reuse_after_daemon_restart(self):
         (self.root / "hold").touch()
         self.start()

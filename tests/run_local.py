@@ -104,7 +104,9 @@ def main():
         python = list(commands(source))
         if not shell or not python:
             parser.error("expected Python and shell tests")
-        groups = [shell] + [[job] for job in python]
+        # test_layout.sh also runs test_monitor*.py with fixed task IDs.
+        serial = [job for job in python if job[0] == "test_monitor_daemon.py"]
+        groups = [shell + serial] + [[job] for job in python if job not in serial]
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             pending = [pool.submit(run_group, source, group) for group in groups]
             for future in as_completed(pending):

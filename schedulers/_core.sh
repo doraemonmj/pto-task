@@ -343,6 +343,25 @@ scheduler_devices_subset() {
 # own solo group, every group equally fragmented -- allocation order is exactly
 # the pool order it has always been.
 scheduler_find_free_devices() {
+    # A failed clock restore must not make every auto Docker job pick the
+    # same bad card. Try the normal placement rules on clean cards first.
+    # If they cannot cover this request, the locked controller can recover.
+    if [[ -n "${SCHEDULER_TASK_DOCKER_IMAGE:-}" ]]; then
+        local marker avoid="${3:-}" clean
+        for marker in "$STATE_DIR"/locks/aic-frequency/.aic-restore-*; do
+            [[ -e "$marker" || -L "$marker" ]] || continue
+            avoid+=",${marker##*-}"
+        done
+        if [[ "$avoid" != "${3:-}" ]] &&
+           clean=$(scheduler_select_devices "$1" "${2:-}" "$avoid" "${4:-}"); then
+            printf '%s' "$clean"
+            return 0
+        fi
+    fi
+    scheduler_select_devices "$@"
+}
+
+scheduler_select_devices() {
     local need="$1" pool="${2:-}" excluded="${3:-}"
     local affinity="${4:-${SCHEDULER_TASK_GROUP_AFFINITY:-0}}"
     local effective id joined group pos group_count prev_count largest=0
@@ -697,6 +716,10 @@ scheduler_schedule_tick() {
         # allocation and validation so policies cannot opt out of the invariant.
         SCHEDULER_TASK_GROUP_AFFINITY=$(scheduler_task_group_affinity "$task_file")
         SCHEDULER_TASK_ALLOCATION_POOLS=$(read_field DEVICE_ALLOCATION_POOLS "$task_file" || true)
+        SCHEDULER_TASK_DOCKER_IMAGE=""
+        if [[ -n "${DOCKER_IMAGES:-}" ]]; then
+            SCHEDULER_TASK_DOCKER_IMAGE=$(read_field DOCKER_IMAGE "$task_file" || true)
+        fi
         if (( index < SCHEDULER_PRIORITY_COUNT )); then
             if [[ -z "$waiting_priority" ]]; then waiting_priority="$task_file"; fi
             request_error=$(scheduler_request_error "$pending_request" "$pending_device_count" "$device_pool")
