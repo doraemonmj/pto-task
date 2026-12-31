@@ -23,9 +23,12 @@ from task_ids import RECORD
 from task_identity import parse_uid
 
 ISO = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d')
-ROOT = Path(__file__).resolve().parent.parent
-if not (ROOT / 'config' / 'taskqueue.conf').exists():
-    ROOT = Path(__file__).resolve().parent
+APP = Path(__file__).resolve().parent
+ROOT = APP.parent
+if APP.name == 'src':
+    ROOT = ROOT / 'runtime'
+elif not (ROOT / 'config' / 'taskqueue.conf').exists():
+    ROOT = APP
 DEFAULT_DB = ROOT / 'state' / 'usage-report' / 'usage.sqlite3'
 DEFAULT_CONFIG = ROOT / 'config' / 'taskqueue.conf'
 

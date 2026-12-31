@@ -4,14 +4,15 @@ import os
 import subprocess
 from unittest.mock import patch
 
+from queue_paths import SRC
 import queue_list
-from test_ci_lifecycle import QueueFixture, REPO, fields
+from test_ci_lifecycle import QueueFixture, fields
 
 
 class QueueListTests(QueueFixture):
     def listing(self, *options, columns=80):
         return subprocess.check_output(
-            ["bash", REPO / "task-submit.sh", "--list", *options],
+            ["bash", SRC / "task-submit.sh", "--list", *options],
             cwd=self.root, env=dict(self.env, COLUMNS=str(columns)), text=True, timeout=10,
         )
 

@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-REPO = Path(__file__).resolve().parents[1]
+from queue_paths import SRC
 
 
 class DaemonMonitorTests(unittest.TestCase):
@@ -27,8 +27,8 @@ class DaemonMonitorTests(unittest.TestCase):
             for name in ('pending', 'running', 'done', 'locks', 'kill', 'fifo'):
                 (queue / name).mkdir(parents=True)
             for name in ('task-daemon.sh', 'daemon_log.py', 'task-submit.sh', 'npu_lock.sh', 'task_ids.py', 'task_identity.py'):
-                shutil.copy(REPO / name, app / name)
-            shutil.copytree(REPO / 'schedulers', app / 'schedulers')
+                shutil.copy(SRC / name, app / name)
+            shutil.copytree(SRC / 'schedulers', app / 'schedulers')
             (app / 'schedulers').chmod(0o755)
             for path in (app / 'schedulers').iterdir():
                 path.chmod(0o644)
@@ -38,7 +38,7 @@ class DaemonMonitorTests(unittest.TestCase):
             dev.mkdir()
             for device in (2, 5, 9, 12):
                 (dev / f'davinci{device}').touch()
-            (app / 'monitor.py').write_text((REPO / 'monitor.py').read_text().replace("Path('/dev')", f'Path({str(dev)!r})'))
+            (app / 'monitor.py').write_text((SRC / 'monitor.py').read_text().replace("Path('/dev')", f'Path({str(dev)!r})'))
             (app / '.pto-task-release').write_text('running-v1\n')
             config = root / 'config'
             config.mkdir()

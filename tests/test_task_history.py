@@ -9,7 +9,8 @@ import select
 import subprocess
 import time
 
-from test_ci_lifecycle import QueueFixture, REPO
+from queue_paths import REPO, SRC
+from test_ci_lifecycle import QueueFixture
 
 
 class TaskHistory(QueueFixture):
@@ -21,7 +22,7 @@ class TaskHistory(QueueFixture):
         self.now = time.time()
 
     def cli(self, *args, result=0, limit=False):
-        cmd = ["bash", str(REPO / "task-submit.sh"), *args]
+        cmd = ["bash", str(SRC / "task-submit.sh"), *args]
         if limit:
             cmd = ["bash", "-c", 'ulimit -Ss 1024 && exec "$@"', "_", *cmd]
         proc = subprocess.run(
@@ -94,7 +95,7 @@ class TaskHistory(QueueFixture):
         log = self.logs / (task + ".log")
         log.write_bytes(b"ready\n")
         with subprocess.Popen(
-            ["bash", REPO / "task-submit.sh", "--wait", task], env=self.env,
+            ["bash", SRC / "task-submit.sh", "--wait", task], env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         ) as client:
             try:
@@ -118,7 +119,7 @@ class TaskHistory(QueueFixture):
     def test_wait_on_orphaned_log_terminates(self):
         (self.logs / (self.task + ".log")).write_text("last output\n")
         proc = subprocess.run(
-            ["bash", REPO / "task-submit.sh", "--wait", self.task], env=self.env,
+            ["bash", SRC / "task-submit.sh", "--wait", self.task], env=self.env,
             capture_output=True, text=True, timeout=3,
         )
         self.assertEqual(proc.returncode, 1)
@@ -438,7 +439,7 @@ class TaskHistory(QueueFixture):
         content = b"X" * 4194304
         log.write_bytes(content)
         proc = subprocess.Popen(
-            ["bash", str(REPO / "task-submit.sh"), "--wait", self.task],
+            ["bash", str(SRC / "task-submit.sh"), "--wait", self.task],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=self.env,
@@ -481,7 +482,7 @@ class TaskHistory(QueueFixture):
             'fi\nexec /usr/bin/awk "$@"\n'
         )
         wrapper.chmod(0o755)
-        proc = self.spawn(["bash", str(REPO / "task-submit.sh"), "--stats"])
+        proc = self.spawn(["bash", str(SRC / "task-submit.sh"), "--stats"])
         try:
             self.wait_for(lambda: (self.root / "enumerated").exists())
             self.cli("--clean")

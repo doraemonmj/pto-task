@@ -5,9 +5,10 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
-bash -n task-daemon.sh task-submit.sh pypto-setup.sh setup.sh deploy.sh npu_lock.sh \
-    scripts/repo-auto-update-deploy.sh scripts/repo-auto-update-adapter.sh \
-    modules/repo_auto_update/updater.sh
+# Bash parses only the first filename passed to -n.
+for script in setup.sh deploy.sh deploy/*.sh src/*.sh src/schedulers/*.sh modules/repo_auto_update/updater.sh; do
+    bash -n "$script"
+done
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_DIR" \
     python3 -m unittest discover -s tests -p 'test_update_manifest.py'
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$REPO_DIR" \

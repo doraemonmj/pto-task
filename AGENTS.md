@@ -1,5 +1,8 @@
 # NPU TaskQueue
 
+Refer to [the development guide](docs/development.md) for file placement,
+source checkout paths and the local test workflow.
+
 ## Development and deployment
 
 - Test locally in isolated queues. Parallelize independent tests. Run fixtures
@@ -12,5 +15,5 @@
 - Fetch the canonical branch, record one full commit ID for the batch and use
   that exact revision on all hosts. Verify both the installed client and the
   running daemon against it. Stop the rollout on a mismatch.
-- See [Install and update](README.md#install-and-update) and
+- See [Install and update](docs/deployment.md) and
   [管理员部署](GUIDE_ZH.md#管理员部署) for the operator procedure.

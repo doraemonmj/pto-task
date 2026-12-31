@@ -52,8 +52,14 @@ def kernel_boot_id():
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
+def runtime_root(app):
+    if app.name == 'app':
+        return app.parent
+    return (app.parent if app.name == 'src' else app) / 'runtime'
+
+
 def public_path(app):
-    return app.parent / 'state/monitor.json' if app.name == 'app' else app / 'runtime/state/monitor.json'
+    return runtime_root(app) / 'state/monitor.json'
 
 
 def bounded_read(path, limit=MAX_BYTES):

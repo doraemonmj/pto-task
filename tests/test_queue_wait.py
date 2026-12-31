@@ -5,15 +5,16 @@ import os
 import subprocess
 import time
 
+from queue_paths import SRC
 import monitor
 import queue_wait
-from test_ci_lifecycle import QueueFixture, REPO
+from test_ci_lifecycle import QueueFixture
 
 
 class QueueWaitTests(QueueFixture):
     def why(self, task, code=0):
         reply = subprocess.run(
-            ["bash", REPO / "task-submit.sh", "--why", task], env=self.env,
+            ["bash", SRC / "task-submit.sh", "--why", task], env=self.env,
             cwd=self.root, capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(reply.returncode, code, reply.stderr)
@@ -92,7 +93,7 @@ class QueueWaitTests(QueueFixture):
             scheduler_note_remaining 0 concurrency
             printf '%s' "$SCHEDULER_WAIT_ROWS"
         """
-        notes = subprocess.check_output(["bash", "-c", script], cwd=REPO, text=True).splitlines()
+        notes = subprocess.check_output(["bash", "-c", script], cwd=SRC, text=True).splitlines()
         self.assertEqual(len(notes), 128)
         self.assertEqual(notes[-1], "12310000007f concurrency - -")
 
@@ -107,7 +108,7 @@ class QueueWaitTests(QueueFixture):
         self.assertIn("运行阶段", self.why(running))
 
         def listing():
-            return subprocess.check_output(["bash", REPO / "task-submit.sh", "--list"],
+            return subprocess.check_output(["bash", SRC / "task-submit.sh", "--list"],
                                            env=self.env, cwd=self.root, text=True, timeout=5)
 
         self.assertRegex(listing(), rf"{pending} .*并发已满")

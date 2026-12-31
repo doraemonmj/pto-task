@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import queue_paths  # Make the checkout modules importable.
 import staging_scheduler as scheduler
 from staging_store import StageStore, clock, marker
 import staging_worker as worker

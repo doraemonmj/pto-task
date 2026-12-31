@@ -12,8 +12,8 @@ INSTALL_BIN="$TEST_ROOT/install-bin"
 FAKE_BIN="$TEST_ROOT/bin"
 mkdir -p "$TEST_REPO" "$FAKE_BIN" "$INSTALL_BIN" "$INSTALL_ROOT/config" \
     "$INSTALL_ROOT/state/locks" "$INSTALL_ROOT/state/running" "$INSTALL_ROOT/state/pending"
-mkdir -p "$TEST_REPO/scripts"
-cp "$REPO_DIR/scripts/live-reload.sh" "$TEST_REPO/scripts/"
+mkdir -p "$TEST_REPO/deploy"
+cp "$REPO_DIR/deploy/live-reload.sh" "$TEST_REPO/deploy/"
 install -m 755 "$REPO_DIR/deploy.sh" "$TEST_REPO/deploy.sh"
 install -m 666 /dev/null "$INSTALL_ROOT/state/locks/update-reservation.lock"
 cat > "$INSTALL_ROOT/config/taskqueue.conf" <<EOF

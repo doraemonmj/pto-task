@@ -3,6 +3,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SRC_DIR="$SCRIPT_DIR/src"
+DEPLOY_DIR="$SCRIPT_DIR/deploy"
+SYSTEMD_DIR="$DEPLOY_DIR/systemd"
 TOOLS_ROOT="/home/pypto-tools"
 TOOL_NAME="pto-task"
 INIT_CONFIG=true
@@ -227,7 +230,7 @@ finish_app_file() {
 
 install_app_file() {
     local source="$1" destination="$2" mode="$3" temp
-    temp="$(mktemp "$APP_DIR/.pto-task-install.XXXXXX")"
+    temp="$(mktemp "${destination%/*}/.pto-task-install.XXXXXX")"
     if ! install -m "$mode" "$source" "$temp"; then
         rm -f "$temp"
         return 1
@@ -467,42 +470,44 @@ for policy in "$SUBMIT_LIMITS_FILE" "$CONFIG_DIR/aic-frequencies.conf"; do
     chmod 0644 "$policy"
 done
 
-install_app_file "$SCRIPT_DIR/queue_errors.py" "$APP_DIR/queue_errors.py" 644
-install_app_file "$SCRIPT_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
-install_app_file "$SCRIPT_DIR/schedulers/_task_ids.sh" "$SCHEDULER_APP_DIR/_task_ids.sh" 644
-install_app_file "$SCRIPT_DIR/schedulers/_priority.sh" "$SCHEDULER_APP_DIR/_priority.sh" 644
+install_app_file "$SRC_DIR/queue_errors.py" "$APP_DIR/queue_errors.py" 644
+install_app_file "$SRC_DIR/schedulers/_runtime_caps.sh" "$SCHEDULER_APP_DIR/_runtime_caps.sh" 644
+install_app_file "$SRC_DIR/schedulers/_task_ids.sh" "$SCHEDULER_APP_DIR/_task_ids.sh" 644
+install_app_file "$SRC_DIR/schedulers/_priority.sh" "$SCHEDULER_APP_DIR/_priority.sh" 644
 # Install dependencies before replacing the isolated Python entry points.
-for module in task_ids task_identity task_docker task_dev task_staging staging_store queue_wait task_history staging_worker staging_preload staging_scheduler staging queue_list submit_limits aic_frequency priority_boost; do
-    install_app_file "$SCRIPT_DIR/$module.py" "$APP_DIR/$module.py" 644
+for module in task_ids task_identity task_docker task_dev task_staging staging_store \
+    queue_wait task_history staging_worker staging_preload staging_scheduler staging \
+    queue_list submit_limits aic_frequency priority_boost; do
+    install_app_file "$SRC_DIR/$module.py" "$APP_DIR/$module.py" 644
 done
-install_app_file "$SCRIPT_DIR/task_dev_client.py" "$APP_DIR/task_dev_client.py" 755
-install_app_file "$SCRIPT_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
-install_app_file "$SCRIPT_DIR/pypto-setup.sh" "$APP_DIR/pypto-setup" 755
+install_app_file "$SRC_DIR/task_dev_client.py" "$APP_DIR/task_dev_client.py" 755
+install_app_file "$SRC_DIR/task-submit.sh" "$APP_DIR/task-submit" 755
+install_app_file "$SRC_DIR/pypto-setup.sh" "$APP_DIR/pypto-setup" 755
 # Install the shared core after the library it sources, then policies, and
 # replace the daemon last. Policy modules retain an API-v1 upgrade bridge, so
 # every intermediate state remains restartable if a file-by-file installation
 # is interrupted.
-install_app_file "$SCRIPT_DIR/schedulers/_core.sh" "$SCHEDULER_APP_DIR/_core.sh" 644
-for scheduler_source in "$SCRIPT_DIR"/schedulers/*.sh; do
+install_app_file "$SRC_DIR/schedulers/_core.sh" "$SCHEDULER_APP_DIR/_core.sh" 644
+for scheduler_source in "$SRC_DIR"/schedulers/*.sh; do
     [[ -f "$scheduler_source" ]] || continue
     case "$(basename "$scheduler_source")" in
         _core.sh|_priority.sh|_task_ids.sh|_runtime_caps.sh) continue ;;
     esac
     install_app_file "$scheduler_source" "$SCHEDULER_APP_DIR/$(basename "$scheduler_source")" 644
 done
-install_app_file "$SCRIPT_DIR/scripts/live-reload.sh" "$APP_LIB_DIR/live-reload.sh" 644
-install_app_file "$SCRIPT_DIR/daemon_log.py" "$APP_DIR/daemon_log.py" 644
-install_app_file "$SCRIPT_DIR/task-daemon.sh" "$APP_DIR/task-daemon" 755
-install_app_file "$SCRIPT_DIR/npu_lock.sh" "$APP_DIR/npu_lock.sh" 755
-install_app_file "$SCRIPT_DIR/scripts/repo-auto-update-deploy.sh" \
+install_app_file "$DEPLOY_DIR/live-reload.sh" "$APP_LIB_DIR/live-reload.sh" 644
+install_app_file "$SRC_DIR/daemon_log.py" "$APP_DIR/daemon_log.py" 644
+install_app_file "$SRC_DIR/task-daemon.sh" "$APP_DIR/task-daemon" 755
+install_app_file "$SRC_DIR/npu_lock.sh" "$APP_DIR/npu_lock.sh" 755
+install_app_file "$DEPLOY_DIR/repo-auto-update-deploy.sh" \
     "$APP_DIR/pto-task-repo-update-deploy" 755
 install_app_file "$SCRIPT_DIR/modules/repo_auto_update/updater.sh" \
     "$REPO_UPDATE_MODULE_DIR/updater.sh" 755
 install_app_file "$SCRIPT_DIR/modules/repo_auto_update/manifest.py" \
     "$REPO_UPDATE_MODULE_DIR/manifest.py" 755
-install_app_file "$SCRIPT_DIR/scripts/repo-auto-update-adapter.sh" \
+install_app_file "$DEPLOY_DIR/repo-auto-update-adapter.sh" \
     "$APP_DIR/pto-task-repo-update-verify" 755
-install_app_file "$SCRIPT_DIR/scripts/repo-auto-update-adapter.sh" \
+install_app_file "$DEPLOY_DIR/repo-auto-update-adapter.sh" \
     "$APP_DIR/pto-task-repo-update-apply" 755
 # Remove application artifacts from the retired branch-HEAD updater and the
 # short-lived dual-channel unit names. These are managed files, not local state.
@@ -516,32 +521,22 @@ for retired_update_file in "$APP_DIR/pto-task-auto-update" \
     fi
     rm -f -- "$retired_update_file"
 done
-install_app_file "$SCRIPT_DIR/pto-task-usage-sampler.sh" "$APP_DIR/pto-task-usage-sampler" 755
-install_app_file "$SCRIPT_DIR/pto-task-stats.sh" "$APP_DIR/pto-task-stats" 755
-install_app_file "$SCRIPT_DIR/usage_report.py" "$APP_DIR/usage_report.py" 755
-install_app_file "$SCRIPT_DIR/monitor.py" "$APP_DIR/monitor.py" 644
-install_app_file "$SCRIPT_DIR/usage_monitor.py" "$APP_DIR/usage_monitor.py" 755
-install_app_file "$SCRIPT_DIR/device_usage.py" "$APP_DIR/device_usage.py" 644
+install_app_file "$SRC_DIR/pto-task-usage-sampler.sh" "$APP_DIR/pto-task-usage-sampler" 755
+install_app_file "$SRC_DIR/pto-task-stats.sh" "$APP_DIR/pto-task-stats" 755
+install_app_file "$SRC_DIR/usage_report.py" "$APP_DIR/usage_report.py" 755
+install_app_file "$SRC_DIR/monitor.py" "$APP_DIR/monitor.py" 644
+install_app_file "$SRC_DIR/usage_monitor.py" "$APP_DIR/usage_monitor.py" 755
+install_app_file "$SRC_DIR/device_usage.py" "$APP_DIR/device_usage.py" 644
 install_app_file "$SCRIPT_DIR/skills/pto-task-operations/SKILL.md" \
     "$APP_DIR/skills/pto-task-operations/SKILL.md" 644
-for usage_monitor_unit in pto-task-usage-monitor.{service,timer}; do
-    rendered_unit="$(sed "s|/home/pypto-tools/pto-task/app|$APP_DIR|g" "$SCRIPT_DIR/$usage_monitor_unit")"
-    write_app_file "$APP_DIR/$usage_monitor_unit" 644 "$rendered_unit"$'\n'
-done
-for usage_report_unit in pto-task-usage-report-{collect,publish}.{service,timer}; do
-    rendered_unit="$(sed "s|/home/pypto-tools/pto-task/app|$APP_DIR|g" "$SCRIPT_DIR/$usage_report_unit")"
-    write_app_file "$APP_DIR/$usage_report_unit" 644 "$rendered_unit"$'\n'
-done
-rendered_service="$(sed "s|/home/pypto-tools/pto-task/app|$APP_DIR|g" "$SCRIPT_DIR/pto-task.service")"
-write_app_file "$APP_DIR/pto-task.service" 644 "$rendered_service"$'\n'
-rendered_usage_service="$(sed "s|/home/pypto-tools/pto-task/app|$APP_DIR|g" "$SCRIPT_DIR/pto-task-usage-sampler.service")"
-write_app_file "$APP_DIR/pto-task-usage-sampler.service" 644 "$rendered_usage_service"$'\n'
-install_app_file "$SCRIPT_DIR/pto-task-usage-sampler.timer" "$APP_DIR/pto-task-usage-sampler.timer" 644
-for unit in pto-task-clean.{service,timer}; do
-    rendered="$(sed "s|/home/pypto-tools/pto-task|$TOOL_ROOT|g" "$SCRIPT_DIR/$unit")"
+# Render the shipped units into the existing flat installation. Keep an
+# explicit list so local templates in the checkout are never installed.
+for unit in pto-task.service pto-task-clean.{service,timer} \
+    pto-task-usage-{monitor,report-collect,report-publish,sampler}.{service,timer}; do
+    rendered="$(sed "s|/home/pypto-tools/pto-task|$TOOL_ROOT|g" "$SYSTEMD_DIR/$unit")"
     write_app_file "$APP_DIR/$unit" 644 "$rendered"$'\n'
 done
-rendered_clean_cron="$(sed "s|/usr/local/bin/task-submit|$BIN_DIR/task-submit|g" "$SCRIPT_DIR/pto-task-clean.cron")"
+rendered_clean_cron="$(sed "s|/usr/local/bin/task-submit|$BIN_DIR/task-submit|g" "$DEPLOY_DIR/cron/pto-task-clean.cron")"
 write_app_file "$APP_DIR/pto-task-clean.cron" 644 "$rendered_clean_cron"$'\n'
 # The administrator already chose to execute this checkout as root, so trust
 # exactly this path for the read-only revision lookup without changing global
@@ -746,7 +741,7 @@ if [[ -f "$CONFIG_FILE" && "$(id -u)" -eq 0 ]]; then
     install -d -m 755 /etc/systemd/system
     # systemd must read RequiresMountsFor before the application disk is mounted.
     daemon_unit=/etc/systemd/system/pto-task.service
-    write_app_file "$daemon_unit" 644 "$rendered_service"$'\n'
+    install_app_file "$APP_DIR/pto-task.service" "$daemon_unit" 644
     boot_link=/etc/systemd/system/multi-user.target.wants/pto-task.service
     if [[ -L "$boot_link" ]]; then
         ln -sfnT "$daemon_unit" "$boot_link"
@@ -824,7 +819,7 @@ if [[ -f "$CONFIG_FILE" && "$(id -u)" -eq 0 ]]; then
     case "$auto_clean" in
         1|true|TRUE|yes|YES|on|ON)
             for unit in pto-task-clean.{service,timer}; do
-                write_app_file "/etc/systemd/system/$unit" 644 "$(cat "$APP_DIR/$unit")"$'\n'
+                install_app_file "$APP_DIR/$unit" "/etc/systemd/system/$unit" 644
             done ;;
         *) systemctl disable --now pto-task-clean.timer >/dev/null 2>&1 || true ;;
     esac

@@ -95,8 +95,8 @@ start_pending_task() {
     [[ -z "$assigned" || "$assigned" == none ]] || IN_USE_SET="${IN_USE_SET}${assigned},"
 }
 
-# shellcheck source=../schedulers/_core.sh
-source "$REPO_DIR/schedulers/_core.sh"
+# shellcheck source=../src/schedulers/_core.sh
+source "$REPO_DIR/src/schedulers/_core.sh"
 
 make_task() {
     local task_id="$1" request="$2" pool="$3"
@@ -212,7 +212,7 @@ for compatibility_module in backfill pool_aware_reservation; do
     (
         unset SCHEDULER_CORE_API_VERSION SCHEDULER_MODULE_API_VERSION SCHEDULER_MODULE_NAME
         # shellcheck source=/dev/null
-        source "$REPO_DIR/schedulers/$compatibility_module.sh"
+        source "$REPO_DIR/src/schedulers/$compatibility_module.sh"
         assert_eq 1 "$SCHEDULER_MODULE_API_VERSION" "$compatibility_module upgrade API"
         declare -F scheduler_schedule_tick >/dev/null || fail "$compatibility_module did not load scheduler core"
         declare -F scheduler_consider_task >/dev/null || fail "$compatibility_module did not expose policy hook"
@@ -229,9 +229,9 @@ run_dynamic_module_case() {
     mkdir -p "$app/schedulers" "$config_dir" "$logs" "$fake_bin" \
         "$state"/{pending,running,done,locks,kill,fifo,usage}
     chmod 1777 "$state"/{pending,locks,kill,fifo}
-    cp "$REPO_DIR/"{task-daemon.sh,daemon_log.py} "$app/"
-    cp "$REPO_DIR/schedulers/_core.sh" "$app/schedulers/_core.sh"
-    cp "$REPO_DIR/schedulers/"{_priority,_runtime_caps,_task_ids}.sh "$app/schedulers/"
+    cp "$REPO_DIR/src/"{task-daemon.sh,daemon_log.py} "$app/"
+    cp "$REPO_DIR/src/schedulers/_core.sh" "$app/schedulers/_core.sh"
+    cp "$REPO_DIR/src/schedulers/"{_priority,_runtime_caps,_task_ids}.sh "$app/schedulers/"
     cat > "$app/schedulers/future_policy.sh" <<'EOF'
 SCHEDULER_MODULE_API_VERSION=2
 SCHEDULER_MODULE_NAME=future_policy

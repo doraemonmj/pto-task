@@ -1,11 +1,9 @@
-import importlib.util
 import json
 import os
 import random
 import sqlite3
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -13,8 +11,7 @@ from unittest.mock import patch
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from queue_paths import SRC
 import usage_monitor as usage
 import usage_report
 
@@ -40,7 +37,6 @@ class UsageFixture(unittest.TestCase):
         p.write_text('SUBMIT_USER=alice\nSTART_TIME=2026-11-05T23:00:00Z\nFINISH_TIME='+end+'\nDEVICE=0,1,2,3\nCOMMAND=secret\n')
         p.chmod(0o644)
         return p
-
 
 
 class UsageMonitorTest(UsageFixture):
@@ -350,7 +346,7 @@ class UsageMonitorTest(UsageFixture):
         trap = self.root / 'trap.conf'
         marker = self.root / 'executed'
         trap.write_text('touch '+str(marker)+'\n')
-        result = subprocess.run(['bash', str(ROOT/'task-submit.sh'), '--usage-monitor', '--json'],
+        result = subprocess.run(['bash', str(SRC / 'task-submit.sh'), '--usage-monitor', '--json'],
             env={**os.environ, 'TASKQUEUE_CONF':str(trap)}, cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertFalse(marker.exists())
         self.assertEqual(json.loads(result.stdout)['schema_version'], 1)

@@ -1,6 +1,5 @@
 """Behavioral fixtures; no test invokes the host's npu-smi or real device API."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -15,10 +14,8 @@ import time
 import unittest
 from unittest import mock
 
-REPO = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('device_usage', REPO / 'device_usage.py')
-usage = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(usage)
+from queue_paths import SRC
+import device_usage as usage
 
 # Legacy and 950 mapping layouts are deliberately different. Physical-ID remap:
 # https://www.hiascend.com/document/detail/zh/Atlas%20200I%20A2/253RC1/re/npu/npusmi_059.html
@@ -243,8 +240,8 @@ else:
 
     def execute(self, command, **overrides):
         env = dict(self.env, **overrides)
-        return subprocess.run(['bash', str(REPO / 'npu_lock.sh'), '12', '--timeout', '1', '--',
-                               sys.executable, '-I', str(REPO / 'device_usage.py'), 'run',
+        return subprocess.run(['bash', str(SRC / 'npu_lock.sh'), '12', '--timeout', '1', '--',
+                               sys.executable, '-I', str(SRC / 'device_usage.py'), 'run',
                                '--output', str(self.output), '--task-id', self.task,
                                '--user', self.user, '--devices', '12', '--interval', '.3',
                                '--timeout', '.15', '--round-timeout', '.5',
@@ -332,14 +329,14 @@ sys.exit(7)
         env = dict(self.env, TASKQUEUE_CONF=str(self.root / 'taskqueue.conf'))
         env.pop('TASKQUEUE_INSIDE', None)
         (self.root / 'taskqueue.conf').write_text('STATE_DIR=' + str(self.state) + '\n')
-        result = subprocess.run(['bash', str(REPO / 'task-submit.sh'), '--device-usage', self.task, '--json'],
+        result = subprocess.run(['bash', str(SRC / 'task-submit.sh'), '--device-usage', self.task, '--json'],
                                 env=env, capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['task_id'], self.task)
         with contextlib.redirect_stdout(io.StringIO()) as captured:
             usage.report(self.state, 7)
         self.assertIn(self.user, captured.getvalue())
-        subprocess.run(['bash', str(REPO / 'pto-task-usage-sampler.sh')], env=env, check=True,
+        subprocess.run(['bash', str(SRC / 'pto-task-usage-sampler.sh')], env=env, check=True,
                        capture_output=True, timeout=3)
         self.assertEqual(self.trace.read_text(), previous)
 
@@ -355,7 +352,7 @@ sys.exit(7)
         env = dict(self.env, TASKQUEUE_CONF=str(config))
         env.pop('TASKQUEUE_INSIDE', None)
         for metric in ('utilization', 'coverage'):
-            result = subprocess.run(['bash', str(REPO / 'task-submit.sh'), '--usage-ranking',
+            result = subprocess.run(['bash', str(SRC / 'task-submit.sh'), '--usage-ranking',
                                      '--days', '0', '--sort', metric, '--json'],
                                     env=env, capture_output=True, text=True, timeout=3)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -403,13 +400,13 @@ sys.exit(7)
                         json.dumps(invalid_event), json.dumps(huge_time)):
             with self.subTest(payload=payload[:30]):
                 self.output.write_text(payload)
-                ranked = subprocess.run(['bash', str(REPO / 'task-submit.sh'), '--usage-ranking', '--json'],
+                ranked = subprocess.run(['bash', str(SRC / 'task-submit.sh'), '--usage-ranking', '--json'],
                                         env=env, capture_output=True, text=True, timeout=3)
                 self.assertEqual(ranked.returncode, 0, ranked.stderr)
                 result = json.loads(ranked.stdout)
                 self.assertEqual(result['status'], 'partial')
                 self.assertEqual(result['skipped_records'], 1)
-                detail = subprocess.run(['bash', str(REPO / 'task-submit.sh'), '--device-usage', self.task, '--json'],
+                detail = subprocess.run(['bash', str(SRC / 'task-submit.sh'), '--device-usage', self.task, '--json'],
                                         env=env, capture_output=True, text=True, timeout=3)
                 self.assertEqual(detail.returncode, 1)
                 self.assertEqual(json.loads(detail.stdout)['status'], 'unknown')
@@ -417,7 +414,7 @@ sys.exit(7)
 
     def test_oversized_allocation_disables_only_telemetry(self):
         devices = ','.join(str(i) for i in range(usage.MAX_DEVICES + 1))
-        result = subprocess.run([sys.executable, '-I', str(REPO / 'device_usage.py'), 'run',
+        result = subprocess.run([sys.executable, '-I', str(SRC / 'device_usage.py'), 'run',
             '--output', str(self.output), '--task-id', self.task, '--user', self.user,
             '--devices', devices, '--', sys.executable, '-c', 'raise SystemExit(7)'],
             env=dict(self.env, TASK_DEVICE=devices), capture_output=True, text=True, timeout=3)
@@ -455,14 +452,14 @@ sys.exit(7)
         app = self.root / 'app'
         app.mkdir()
         for name in ('device_usage.py', 'daemon_log.py', 'monitor.py', 'npu_lock.sh', 'task_ids.py', 'task_identity.py'):
-            shutil.copy(REPO / name, app / name)
-        shutil.copytree(REPO / 'schedulers', app / 'schedulers')
+            shutil.copy(SRC / name, app / name)
+        shutil.copytree(SRC / 'schedulers', app / 'schedulers')
         (app / 'schedulers').chmod(0o755)
         for path in (app / 'schedulers').iterdir():
             path.chmod(0o644)
         # Match existing daemon fixtures: simulate administrative startup without
         # privileges in a private application copy, never a production override.
-        daemon_source = (REPO / 'task-daemon.sh').read_text().replace(
+        daemon_source = (SRC / 'task-daemon.sh').read_text().replace(
             'sample_user=root', 'sample_user=' + self.user)
         (app / 'task-daemon.sh').write_text(daemon_source)
         (self.fake / 'id').write_text('#!/bin/bash\nif [[ "$*" == -u ]]; then echo 0; else exec /usr/bin/id "$@"; fi\n')
@@ -490,7 +487,7 @@ sys.exit(7)
         daemon = subprocess.Popen(['bash', str(app / 'task-daemon.sh')], env=env,
                                   stdout=subprocess.DEVNULL, stderr=stderr)
         try:
-            client = ['bash', str(REPO / 'task-submit.sh')]
+            client = ['bash', str(SRC / 'task-submit.sh')]
             try:
                 result = subprocess.run([*client, '--device', '12', '--run', 'sleep 1.1; exit 7'],
                                         env=env, capture_output=True, text=True, timeout=12)

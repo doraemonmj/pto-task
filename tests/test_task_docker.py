@@ -13,9 +13,10 @@ import time
 import unittest
 from unittest.mock import patch
 
+from queue_paths import REPO, SRC
 import task_docker as docker
 import task_dev
-from test_ci_lifecycle import QueueFixture, REPO, fields
+from test_ci_lifecycle import QueueFixture, fields
 
 
 FAKE = r'''#!/usr/bin/python3
@@ -105,15 +106,15 @@ class DockerQueue(QueueFixture):
         (self.app.parent / "state").symlink_to(self.state, target_is_directory=True)
         for file in ("task-daemon.sh", "npu_lock.sh", "task_identity.py", "task_ids.py",
                      "monitor.py", "daemon_log.py", "task_dev.py", "task_dev_client.py"):
-            shutil.copy2(REPO / file, self.app / file)
-        shutil.copytree(REPO / "schedulers", self.app / "schedulers")
-        for file in (*REPO.glob("staging*.py"), REPO / "submit_limits.py", REPO / "task_staging.py"):
+            shutil.copy2(SRC / file, self.app / file)
+        shutil.copytree(SRC / "schedulers", self.app / "schedulers")
+        for file in (*SRC.glob("staging*.py"), SRC / "submit_limits.py", SRC / "task_staging.py"):
             shutil.copy2(file, self.app / file.name)
         self.fake = self.root / "docker"
         self.fake.write_text(FAKE)
         self.fake.chmod(0o755)
         # Only the private test copy can invoke the fake engine.
-        source = (REPO / "task_docker.py").read_text()
+        source = (SRC / "task_docker.py").read_text()
         start = source.index("DOCKER = (")
         end = source.index("\n", start)
         source = source[:start] + f"DOCKER = ({str(self.fake)!r},)" + source[end:]
@@ -129,7 +130,7 @@ class DockerQueue(QueueFixture):
         self.wait_for(lambda: pid.exists() and pid.read_text().strip() == str(self.daemon.pid))
 
     def cli(self, *args, code=0):
-        p = subprocess.run(["bash", REPO / "task-submit.sh", *args], env=self.env,
+        p = subprocess.run(["bash", SRC / "task-submit.sh", *args], env=self.env,
                            cwd=self.root, capture_output=True, timeout=15, text=True)
         self.assertEqual(p.returncode, code, p.stderr + p.stdout)
         return (p.stdout if code == 0 else p.stderr).strip()
@@ -169,7 +170,7 @@ class DockerQueue(QueueFixture):
         self.output = self.root / f"dev-{user or 'local'}.log"
         (self.root / "dev-open").unlink(missing_ok=True)
         with self.output.open("w") as log:
-            dev = subprocess.Popen([*prefix, "bash", REPO / "task-submit.sh", "--dev", "other:v2"],
+            dev = subprocess.Popen([*prefix, "bash", SRC / "task-submit.sh", "--dev", "other:v2"],
                                    cwd=self.root, env=self.env, start_new_session=True,
                                    stdin=subprocess.PIPE, stdout=log, stderr=log)
         self.processes.append(dev)
@@ -282,7 +283,7 @@ class DockerQueue(QueueFixture):
                 subprocess.run([
                     "bash", "-ec", 'source "$1"; exec {fd}<"$2/.dispatch-lock.env"; flock -x "$fd"; '
                     'lock_scheduler_install "$2"; reload_installed_scheduler "$2" "$3" 12',
-                    "_", REPO / "scripts/live-reload.sh", self.state / "running", str(self.daemon.pid),
+                    "_", REPO / "deploy/live-reload.sh", self.state / "running", str(self.daemon.pid),
                 ], env=self.env, cwd=self.root, check=True, timeout=20)
             else:
                 os.kill(listener, signal.SIGKILL)
@@ -321,7 +322,7 @@ class DockerQueue(QueueFixture):
         (self.root / "dev-open").unlink()
         slow = self.root / "delay-create"
         slow.touch()
-        client = self.spawn(["bash", REPO / "task-submit.sh", "--dev", "other:v2"])
+        client = self.spawn(["bash", SRC / "task-submit.sh", "--dev", "other:v2"])
         container = self.root / ("a" + str(os.getuid()).zfill(63))
         self.wait_for(container.exists)
         client.kill()
@@ -469,7 +470,7 @@ class DockerQueue(QueueFixture):
             config.write("DOCKER_ONLY=true\n")
         self.start()
         job = subprocess.check_output(
-            ["runuser", "-u", "nobody", "--", "bash", REPO / "task-submit.sh",
+            ["runuser", "-u", "nobody", "--", "bash", SRC / "task-submit.sh",
              "--device", "2", "echo hello"], env=self.env, cwd=self.root, text=True, timeout=8,
         ).strip()
         self.assertEqual(self.done(job)["EXIT_CODE"], "23", self.read_log(job))
@@ -651,7 +652,7 @@ class DockerQueue(QueueFixture):
         (self.app / "aic_frequency.py").write_text(f"""
 import fcntl, os, runpy, sys
 from unittest.mock import Mock
-scope = runpy.run_path({str(REPO / 'aic_frequency.py')!r})
+scope = runpy.run_path({str(SRC / 'aic_frequency.py')!r})
 assert 'SECRET' not in os.environ and 'DOCKER_HOST' not in os.environ
 driver = Mock()
 driver.acl.aclInit.return_value = driver.acl.aclrtSetDevice.return_value = 0
@@ -713,7 +714,7 @@ except RuntimeError as exc:
         self.wait_for(lambda: "Docker ps failed" in self.read_log(job))
         self.assertTrue(record.exists())
         self.assertFalse((self.state / "done" / job).exists())
-        check = subprocess.run(["bash", REPO / "npu_lock.sh", "2", "-t", ".3", "--", "true"],
+        check = subprocess.run(["bash", SRC / "npu_lock.sh", "2", "-t", ".3", "--", "true"],
                                env=dict(self.env, TASKQUEUE_LOCK_STATE_DIR=str(self.state)),
                                capture_output=True, timeout=3)
         self.assertEqual(check.returncode, 125, check.stderr)

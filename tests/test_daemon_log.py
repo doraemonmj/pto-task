@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 from unittest import mock
 
+import queue_paths  # Make the checkout modules importable.
 import daemon_log
 from test_ci_lifecycle import QueueFixture
 

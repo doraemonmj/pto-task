@@ -8,8 +8,9 @@ import subprocess
 import time
 from unittest import mock
 
+from queue_paths import SRC
 import priority_boost as boost
-from test_ci_lifecycle import QueueFixture, REPO
+from test_ci_lifecycle import QueueFixture
 
 
 class BoostTests(QueueFixture):
@@ -17,7 +18,7 @@ class BoostTests(QueueFixture):
         super().setUp()
         self.ledger = self.config.with_name("taskqueue-priority-boost.conf")
         self.emergency = self.config.with_name("taskqueue-priority-emergency.conf")
-        self.client = ["bash", str(REPO / "task-submit.sh")]
+        self.client = ["bash", str(SRC / "task-submit.sh")]
         self.pending = self.state / "pending"
 
     def admin_prefix(self):
@@ -265,7 +266,7 @@ class BoostTests(QueueFixture):
         self.assertFalse(self.ledger.exists())
 
     def test_daemon_consumes_boost_once_without_preempting(self):
-        self.daemon = self.spawn(self.admin_prefix() + ["bash", str(REPO / "task-daemon.sh"), "--live-reload-v3"])
+        self.daemon = self.spawn(self.admin_prefix() + ["bash", str(SRC / "task-daemon.sh"), "--live-reload-v3"])
         self.wait_for(lambda: (self.state / "task-daemon.pid").exists())
         running = self.cli("--no-device", "while [ ! -e release ]; do sleep .05; done; echo running >> order")
         self.wait_for(lambda: (self.state / "running" / running).exists())
@@ -283,7 +284,7 @@ class BoostTests(QueueFixture):
         first = self.cli("--no-device", "echo first >> order")
         second = self.cli("--no-device", "echo second >> order")
         (self.state / "maintenance").touch()
-        prefix = self.admin_prefix() + ["bash", str(REPO / "task-daemon.sh"), "--live-reload-v3"]
+        prefix = self.admin_prefix() + ["bash", str(SRC / "task-daemon.sh"), "--live-reload-v3"]
         self.daemon = self.spawn(prefix)
         pid_file = self.state / "task-daemon.pid"
         self.wait_for(pid_file.exists)

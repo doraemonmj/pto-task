@@ -8,7 +8,7 @@ fail() { echo "error: $*" >&2; exit 1; }
 assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$1', got '$2'"; }
 
 # Exercise the scheduler without starting a daemon or touching device state.
-source "$REPO_DIR/schedulers/_core.sh"
+source "$REPO_DIR/src/schedulers/_core.sh"
 AVAILABLE_DEVICES="0,1,2,3,4,5,6,7"
 DEVICE_GROUPS=""
 SCHEDULER_TASK_ALLOCATION_POOLS="0,1,2,3;4,5,6,7"
@@ -70,7 +70,7 @@ assert_eq "4,5,6,7" "$STARTED" "same-pool plan started"
 
 # Exercise the actual backfill queue walk: a blocked large task must not block
 # a younger small task, while an available whole pool must satisfy the large one.
-source "$REPO_DIR/schedulers/backfill.sh"
+source "$REPO_DIR/src/schedulers/backfill.sh"
 SCHEDULER_MODE=backfill
 resolve_device_request() {
     scheduler_find_free_devices "$(device_request_count "$3")" "$4" ""

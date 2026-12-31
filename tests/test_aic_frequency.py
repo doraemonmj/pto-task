@@ -11,11 +11,11 @@ import threading
 import unittest
 from unittest import mock
 
+from queue_paths import SRC
 import aic_frequency as clock
 from test_ci_lifecycle import QueueFixture
 
 
-REPO = Path(__file__).resolve().parents[1]
 USER = pwd.getpwuid(os.getuid()).pw_name
 
 
@@ -34,7 +34,7 @@ class FrequencyPolicyTests(unittest.TestCase):
         self.env.pop("TASKQUEUE_INSIDE", None)
 
     def cli(self, *args, ok=True):
-        result = subprocess.run(["bash", str(REPO / "task-submit.sh"), *args], cwd=self.root,
+        result = subprocess.run(["bash", str(SRC / "task-submit.sh"), *args], cwd=self.root,
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode == 0, ok, result)
         return result.stdout if ok else result.stderr
@@ -117,15 +117,15 @@ class QueueTests(QueueFixture):
         super().setUp()
         app = self.app = self.root / "private/app"
         app.mkdir(parents=True)
-        shutil.copytree(REPO / "schedulers", app / "schedulers")
+        shutil.copytree(SRC / "schedulers", app / "schedulers")
         for script in ("task-daemon.sh", "daemon_log.py", "npu_lock.sh", "monitor.py", "task_ids.py", "task_identity.py"):
-            shutil.copy(REPO / script, app)
+            shutil.copy(SRC / script, app)
         # Replace only the hardware and root identity in the private copy.
         # This test process stays unprivileged. The shipped program has no test mode.
         (app / "aic_frequency.py").write_text(f"""
 import os, runpy, sys
 from unittest.mock import Mock
-scope = runpy.run_path({str(REPO / "aic_frequency.py")!r})
+scope = runpy.run_path({str(SRC / "aic_frequency.py")!r})
 if sys.argv[1] == 'run':
     assert 'CLIENT_ONLY' not in os.environ
     driver = Mock()
@@ -155,7 +155,7 @@ except (ValueError, PermissionError, RuntimeError) as exc:
         self.env["TASK_FREQ_MHZ"] = "stale"
 
     def enqueue(self, freq, command):
-        argv = ["bash", str(REPO / "task-submit.sh"), "--device", "auto"]
+        argv = ["bash", str(SRC / "task-submit.sh"), "--device", "auto"]
         if freq:
             argv.extend(["--freq", freq])
         return subprocess.check_output(argv + ["--env", "CLIENT_ONLY=ok", command],
