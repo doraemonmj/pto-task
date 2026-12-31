@@ -41,6 +41,9 @@ task-submit --log "$id"
 
 ## Install and update
 
+On shared hosts, [review NPU access permissions](docs/administration.md#shared-host-permissions)
+before deployment. Users with direct device access can bypass the queue.
+
 Deploy only a verified commit from **`pypto-tools/npu-taskqueue:main`**.
 Follow the [installation procedure](docs/deployment.md) to prepare a clean
 checkout, record the full commit ID and verify the client and daemon on

@@ -5,6 +5,9 @@ and merge through a PR. A merge alone does not request a deployment. When a
 rollout is requested, prepare one clean checkout from the canonical repository
 and record the full revision for the entire batch.
 
+Before opening the queue to users, check [shared host permissions](administration.md#shared-host-permissions).
+Neither installer revokes existing device or Docker access.
+
 ```bash
 set -eu
 git clone --single-branch --branch main https://github.com/pypto-tools/npu-taskqueue.git queue-release

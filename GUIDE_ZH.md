@@ -22,6 +22,23 @@ PID、进程启动时间和主机启动标识；客户端被强杀、变为僵�
 **先本地验证，再通过 PR 合入 `pypto-tools/npu-taskqueue` 的 `main`。所有服务器只部署主仓主线版本。**
 合入本身不代表要部署。首次安装、手动升级、热修复、自动更新和回退都遵守这条约定。
 
+### 共享主机权限检查
+
+如果要求所有 NPU 任务都经过队列，管理员还需限制用户在队列外直接用卡。
+`setup.sh` 和 `deploy.sh` 不会自动收回用户已有的权限。
+
+- 将普通提交用户移出 `HwHiAiUser` 组，保留该组供调度器临时授权。
+  核对 NPU 设备节点的属组、权限和 ACL，收回其他直接用卡权限。
+- 将 root、无限制的 `sudo` 和宿主机 Docker 控制权限留给管理员。
+  同时检查 `docker` 组成员和 Docker 套接字的访问权限。
+- 只允许管理员修改队列程序、配置和 systemd 单元。保留下文所述的共享目录和锁文件权限。
+
+调整用户组后，用新登录会话复核权限，已有进程可能仍保留原来的组权限。
+在默认 `HwHiAiUser` 模式下，**普通宿主机任务即使指定 `--no-device` 也会获得 NPU 设备组权限**。
+队列锁无法强制进程只访问分配到的卡。`DOCKER_ONLY=true` 也只约束经队列提交的任务。
+
+### 安装与升级
+
 1. 部署前按[部署指南](docs/deployment.md)从主仓获取干净的主线副本，记录完整提交 SHA。同一批机器使用同一 SHA，途中主线有新提交留到下一批。
 2. 离线传输从该副本执行 `git bundle create ../queue.bundle refs/heads/main`，目标机执行
    `git clone --branch main queue.bundle queue-release`。进入目录核对 `git rev-parse HEAD` 与记录一致，且 `git status --porcelain` 输出为空。禁止部署开发分支、PR head、个人 fork 或临时补丁。回退使用此前验证过的主线提交。
@@ -247,7 +264,7 @@ DOCKER_ONLY=false
 配置镜像、工作区或强制策略后，排空队列再重启守护进程。容器硬上限必须为正整数，
 可用 SIGHUP 更新后续任务。镜像列表默认留空，禁用容器功能。
 `DOCKER_ONLY=true` 使普通任务默认使用首个镜像，拒绝旧客户端的宿主机执行请求。
-主机上的 root、独立 Docker 权限和直接访问设备的权限需另行管理，队列只能约束经它调度的任务。
+宿主机上的权限仍需单独管理，见[共享主机权限检查](#共享主机权限检查)。
 
 在宿主机也可直接运行 `task-submit --docker my-image:v1 --device auto --run 'python test.py'`。
 启用共享目录时从自己的工作区内提交，未配置目录时只使用镜像内容。

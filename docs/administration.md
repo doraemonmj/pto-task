@@ -210,3 +210,23 @@ The daemon itself must run as root to schedule work. By default,
 user with the `HwHiAiUser` NPU device group. Setting `TASK_EXECUTION_MODE="root"`
 gives every queued command root privileges. Use this setting only when every
 queue submitter is trusted. Restart the daemon after changing this setting.
+
+## Shared host permissions
+
+If all NPU use must go through the queue, restrict access on the host.
+`setup.sh` and `deploy.sh` leave existing user privileges in place.
+
+- Remove ordinary submitters from `HwHiAiUser`. Keep the group so the daemon
+  can grant access to jobs. Check device node ownership, permissions and ACLs
+  for other grants of direct NPU access.
+- Restrict root access, unrestricted `sudo` and control of the host Docker
+  daemon (including the `docker` group and socket) to administrators.
+- Limit write access to installed programs, configuration and systemd units
+  to administrators. Preserve the [shared directory and lock modes](deployment.md#installed-files).
+
+Verify group changes in a fresh login session. Existing processes may retain
+their previous groups.
+
+In the default `HwHiAiUser` mode, native jobs receive the NPU group even with
+`--no-device`. Queue locks coordinate scheduling but cannot enforce per-device
+access. `DOCKER_ONLY=true` applies only to jobs submitted through the queue.
