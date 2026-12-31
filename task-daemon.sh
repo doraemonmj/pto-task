@@ -30,9 +30,18 @@ if [[ -L "$CONFIG_DIR" || -L "$CONF_FILE" ||
     exit 1
 fi
 unset MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET MAX_STAGING_CONCURRENT STAGING_LOOKAHEAD
+unset DOCKER_IMAGES DOCKER_WORKSPACE_ROOT DOCKER_ONLY DOCKER_MAX_TIME_HARD_CAP
+DOCKER_MAX_TIME_HARD_CAP=3600
 MEMORY_BUDGET=auto
 PREPARE_CLEANUP_GRACE=30
 source "$CONF_FILE"
+case "${DOCKER_ONLY-false}" in
+    true)
+        /usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_docker.py" check \
+            "${DOCKER_IMAGES%%,*}" "${DOCKER_IMAGES:-}" || exit 1 ;;
+    false) ;;
+    *) echo "error: DOCKER_ONLY must be true or false" >&2; exit 1 ;;
+esac
 STATE_DIR="${STATE_DIR:-${BASE_DIR:-}}"
 if [[ -z "$STATE_DIR" ]]; then
     if [[ -f "$SCRIPT_DIR/../config/taskqueue.conf" ]]; then STATE_DIR="$SCRIPT_DIR/../state"; else STATE_DIR="$SCRIPT_DIR/runtime/state"; fi
@@ -140,6 +149,7 @@ stage_tick() {
     if ! compgen -G "$PENDING_DIR/stage_*" >/dev/null &&
        ! compgen -G "$STAGE_DIR/active/*" >/dev/null; then return 0; fi
     local -a flags=()
+    if [[ "$DOCKER_ONLY" == true ]]; then flags+=(--docker-only); fi
     local order=""
     if [[ -e "$MAINT_FILE" || "${1:-}" == paused ]]; then
         flags+=(--paused)
@@ -169,6 +179,7 @@ parse_task_file() {
     SUBMIT_TIME=""
     WORK_DIR=""
     COMMAND=""
+    DOCKER_IMAGE=""
     DEVICE=""
     FREQ_MHZ=""
     DEVICE_AUTO=0
@@ -197,6 +208,7 @@ parse_task_file() {
             SUBMIT_TIME) SUBMIT_TIME="$value" ;;
             WORK_DIR)    WORK_DIR="$value" ;;
             COMMAND)     COMMAND="$value" ;;
+            DOCKER_IMAGE) DOCKER_IMAGE="$value" ;;
             DEVICE)      DEVICE="$value" ;;
             FREQ_MHZ)    FREQ_MHZ="$value" ;;
             DEVICE_AUTO) DEVICE_AUTO="$value" ;;
@@ -234,11 +246,11 @@ read_field() {
     return 1
 }
 
-# Only GitHub Actions --run submissions carry this binding. An old/unbound
+# GitHub Actions and development sessions bind --run to the waiter. An old/unbound
 # task keeps its detached lifetime. Read /proc rather than kill -0 so zombie
 # clients and PID reuse cannot keep an abandoned allocation alive.
 ci_client_alive() {
-    local file="$1" key value metadata pid="" ticks="" boot="" proc_stat
+    local file="$1" key value metadata pid="" ticks="" boot="" parent="" proc_stat
     local -a proc_fields
     # Skip the per-field loop for ordinary jobs on a busy queue.
     { metadata=$(<"$file"); } 2>/dev/null || return 0
@@ -246,6 +258,7 @@ ci_client_alive() {
     while IFS='=' read -r key value; do
         case "$key" in
             CI_CLIENT_PID) pid="$value" ;;
+            CI_CLIENT_PARENT_PID) parent="$value" ;;
             CI_CLIENT_START_TICKS) ticks="$value" ;;
             CI_CLIENT_BOOT_ID) boot="$value" ;;
         esac
@@ -254,6 +267,7 @@ ci_client_alive() {
     { IFS= read -r proc_stat < "/proc/$pid/stat"; } 2>/dev/null || return 1
     read -ra proc_fields <<< "${proc_stat##*) }"
     [[ "${proc_fields[19]:-}" == "$ticks" &&
+       ( -z "$parent" || "${proc_fields[1]:-}" == "$parent" ) &&
        "${proc_fields[0]:-Z}" != Z && "${proc_fields[0]:-X}" != X ]]
 }
 
@@ -293,13 +307,13 @@ append_lifecycle_result() {
     local task_id="$1" result="$2" key value reason
     while IFS='=' read -r key value; do
         case "$key" in
-            FREQ_MHZ|CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID|STAGE_CLAIM|STAGE_MAX_TIME)
+            DOCKER_IMAGE|FREQ_MHZ|CI_CLIENT_BOUND|CI_CLIENT_PID|CI_CLIENT_PARENT_PID|CI_CLIENT_START_TICKS|CI_CLIENT_BOOT_ID|STAGE_CLAIM|STAGE_MAX_TIME)
                 printf '%s=%s\n' "$key" "$value" >> "$result" || return 1 ;;
         esac
     done < "$RUNNING_DIR/$task_id" || return 1
     if [[ -f "$KILL_DIR/$task_id" ]]; then
         reason=$(read_field CANCEL_REASON "$KILL_DIR/$task_id" || true)
-        case "$reason" in client_lost|signal|user_cancel|device_timeout) ;; *) reason=user_cancel ;; esac
+        case "$reason" in client_lost|signal|user_cancel|device_timeout|supervisor_lost) ;; *) reason=user_cancel ;; esac
         printf 'CANCEL_REASON=%s\n' "$reason" >> "$result"
     fi
 }
@@ -381,7 +395,7 @@ device_request_count() {
 update_in_use_set() {
     IN_USE_SET=","
     RUNNING_8_CARD_TASKS=0
-    local rf dev d device_count
+    local rf dev d device_count marker task
     local -a _devs
     for rf in "$RUNNING_DIR"/{task_*,$QUEUE_SHORT_GLOB}; do
         [ -f "$rf" ] || continue
@@ -399,6 +413,18 @@ update_in_use_set() {
         for d in "${_devs[@]}"; do
             [[ -n "$d" ]] && IN_USE_SET="$IN_USE_SET$d,"
         done
+    done
+    # Even if the running record was lost, a Docker lease still reserves
+    # its devices until recovery verifies that the container is gone.
+    for marker in "$RUNNING_DIR"/.docker-*.env; do
+        [[ -f "$marker" ]] || continue
+        task=${marker##*/.docker-}
+        task=${task%.env}
+        [[ "$task" =~ ^${QUEUE_TASK_ID_PATTERN}$ && ! -f "$RUNNING_DIR/$task" ]] || continue
+        if IFS= read -r dev < "$marker" && [[ "$dev" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            IN_USE_SET+="$dev,"
+        fi
+        reap_docker "$task"
     done
 }
 
@@ -509,6 +535,12 @@ reload_runtime_config() {
         log "invalid MAX_TIME_HARD_CAP_BY_USER or unreadable config; keeping previous user runtime caps"
     fi
     new_cap=$(read_hot_key MAX_TIME_HARD_CAP)
+    local docker_cap
+    if docker_cap=$(read_hot_key DOCKER_MAX_TIME_HARD_CAP 3600) && valid_docker_cap "$docker_cap"; then
+        DOCKER_MAX_TIME_HARD_CAP="$docker_cap"
+    else
+        log "invalid DOCKER_MAX_TIME_HARD_CAP; keeping previous Docker runtime cap"
+    fi
     new_grace=$(read_hot_key KILL_GRACE)
     if new_cleanup_grace=$(read_hot_key PREPARE_CLEANUP_GRACE 30) && valid_cleanup_grace "$new_cleanup_grace"; then
         PREPARE_CLEANUP_GRACE="$new_cleanup_grace"
@@ -633,14 +665,33 @@ sweep_task() {
     kill -KILL $leftover 2>/dev/null
 }
 
-# 将一个未正常收尾的 running 任务标记为中断：写 done 记录、清理临时文件、
-# 移除 running 文件。移除 running 文件是关键——它解除了 any_device_in_use 的设备占用。
+# A killed Docker client does not prove the container has stopped. Retain
+# running/ across retries and daemon restarts. Never wait on Docker in a tick.
+recover_docker() {
+    /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -B -S \
+        "$SCRIPT_DIR/task_docker.py" recover "$STATE_DIR" "$1" >> "$LOGS_DIR/$1.log" 2>&1
+}
+
+declare -A DOCKER_REAP_PID
+reap_docker() {
+    local id=$1 pid=${DOCKER_REAP_PID[$1]:-}
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then return; fi
+    (recover_docker "$id" || sleep 3) &
+    DOCKER_REAP_PID[$id]=$!
+}
+
+# 将中断任务写入 done，确认容器已清理后再删除 running 记录并释放卡。
 finalize_interrupted() {
     local task_id="$1"
     local exit_code="${2:-137}"
     local rf="$RUNNING_DIR/$task_id"
     local result_file="$DONE_DIR/.${task_id}.${BASHPID}.tmp"
     [ -f "$rf" ] || return 0
+    if [[ -f "$RUNNING_DIR/.docker-$task_id.env" ]]; then
+        reap_docker "$task_id"
+        return 1
+    fi
+    unset 'DOCKER_REAP_PID[$task_id]'
     # A crash just after the atomic done rename leaves only metadata to clean.
     if [[ -f "$DONE_DIR/$task_id" ]]; then
         rm -f "$rf" "$RUNNING_DIR/${task_id}.env" "$FIFO_DIR/$task_id" "$LOGS_DIR/${task_id}.sh"
@@ -790,7 +841,22 @@ run_task() {
     # Check against the claimed inode owner and the scheduler's actual grant.
     # Neither the request fields nor the submitted environment are trusted.
     local launch_mode="$TASK_EXECUTION_MODE"
-    if [[ -n "$FREQ_MHZ" || "${5:-}" == recover ]]; then
+    local docker_devices="${4:-}"
+    if [[ "$DOCKER_ONLY" == true && -z "$DOCKER_IMAGE" ]]; then
+        write_reject "$task_id" "error: DOCKER_ONLY requires a managed container. Resubmit with the current client."
+        return 0
+    fi
+    if [[ -n "$DOCKER_IMAGE" ]]; then
+        [[ "$docker_devices" != none ]] || docker_devices=""
+        if [[ -n "$FREQ_MHZ" || "${5:-}" == recover || -f "$STAGE_DIR/children/$task_id" ||
+              ",${DOCKER_IMAGES:-}," != *",$DOCKER_IMAGE,"* ||
+              ( "$DEVICE" != "$docker_devices" && !( "$DEVICE" == none && -z "$docker_devices" ) ) ||
+              ( -n "$docker_devices" && ! "$docker_devices" =~ ^[0-9]+(,[0-9]+)*$ ) ]]; then
+            write_reject "$task_id" "error: Docker image, device grant, staging or frequency policy rejected"
+            return 0
+        fi
+        launch_mode=docker
+    elif [[ -n "$FREQ_MHZ" || "${5:-}" == recover ]]; then
         if [[ ! "$FREQ_MHZ" =~ ^([1-9][0-9]{0,4})?$ || -z "${3:-}" || "$SUBMIT_USER" != "${3:-}" ||
               "$DEVICE" != "${4:-}" || ! "$DEVICE" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
             write_reject "$task_id" "error: invalid --freq request, owner or device allocation"
@@ -847,6 +913,15 @@ run_task() {
     effective_max_time=${effective_max_time#"${effective_max_time%%[!0]*}"}
     effective_max_time=${effective_max_time:-0}
     hard_cap=$((10#$hard_cap))
+    if [[ "$launch_mode" == docker && -n "$docker_devices" ]]; then
+        # Even a per-user exemption cannot grant an unbounded NPU shell.
+        local limit
+        for limit in "$MAX_TIME_HARD_CAP" "$DOCKER_MAX_TIME_HARD_CAP"; do
+            if (( 10#$limit > 0 && (hard_cap == 0 || 10#$limit < hard_cap) )); then
+                hard_cap=$((10#$limit))
+            fi
+        done
+    fi
     if ! valid_runtime_seconds "$effective_max_time"; then
         if (( hard_cap == 0 )); then
             write_reject "$task_id" "error: --max-time exceeds the supported range"
@@ -864,7 +939,7 @@ run_task() {
     unset TASK_DEVICE TASK_FREQ_MHZ
     local -a env_args=()
     local env_file="$RUNNING_DIR/${task_id}.env"
-    if [ -f "$env_file" ]; then
+    if [[ "$launch_mode" != docker && -f "$env_file" ]]; then
         while IFS= read -r -d '' line; do
             [[ "$line" != TASK_DEVICE=* && "$line" != TASK_FREQ_MHZ=* ]] || continue
             env_args+=("$line")
@@ -887,7 +962,7 @@ run_task() {
 
     # {} 占位符替换（支持双引号命令，替换后跳过自动注入）
     local placeholder_used=false
-    if [[ -n "$DEVICE" && "$DEVICE" != "none" && "$COMMAND" == *'{}'* ]]; then
+    if [[ "$launch_mode" != docker && -n "$DEVICE" && "$DEVICE" != "none" && "$COMMAND" == *'{}'* ]]; then
         COMMAND="${COMMAND//\{\}/$DEVICE}"
         placeholder_used=true
         log "placeholder: {} -> $DEVICE"
@@ -901,7 +976,7 @@ run_task() {
     #   4. 命令已含 --device/--devices（用户已显式指定）
     #   5. 命令已含 -d <数字>（用户已显式指定设备号）
     #   6. 命令含管道/链式符号（追加到末尾会作用于错误的子命令）
-    if [[ -n "$DEVICE" && "$DEVICE" != "none" && "${DEVICE_AUTO:-0}" == "1" ]]; then
+    if [[ "$launch_mode" != docker && -n "$DEVICE" && "$DEVICE" != "none" && "${DEVICE_AUTO:-0}" == "1" ]]; then
         if [[ "$placeholder_used" == "true" ]]; then
             log "placeholder {} used, skip auto-inject"
         elif [[ "$COMMAND" == *'$TASK_DEVICE'* || "$COMMAND" == *'${TASK_DEVICE}'* ]]; then
@@ -934,7 +1009,8 @@ run_task() {
         script_text+=$'touch "$TASK_STAGE_DIR/locked" || exit 125\n'
     fi
     # Never run a truncated command if a write or close failed.
-    if ! cat > "$task_script" <<< "$script_text$COMMAND" || ! chmod 644 "$task_script"; then
+    if [[ "$launch_mode" != docker ]] &&
+       { ! cat > "$task_script" <<< "$script_text$COMMAND" || ! chmod 644 "$task_script"; }; then
         rm -f -- "$task_script"
         write_reject "$task_id" "error: cannot write task script"
         return 1
@@ -942,25 +1018,34 @@ run_task() {
 
     # The outer lock owns the allocation. Legacy nested calls inherit it.
     local exec_cmd="bash '$task_script'"
+    local -a sampler=() docker_command=()
+    if [[ "$launch_mode" == docker ]]; then
+        docker_command=(/usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_docker.py" run
+            "$STATE_DIR" "$task_id" "$docker_devices" "$DOCKER_IMAGES" "${DOCKER_WORKSPACE_ROOT:-}")
+    fi
     if [[ -n "$DEVICE" && "$DEVICE" != "none" ]]; then
         local sample_cmd="" sample_user="$SUBMIT_USER"
-        [[ "$TASK_EXECUTION_MODE" != root ]] || sample_user=root
+        [[ "$TASK_EXECUTION_MODE" != root && "$launch_mode" != docker ]] || sample_user=root
         case "${USAGE_SAMPLING_ENABLED:-false}" in
             1|true|TRUE|yes|YES|on|ON)
                 # Only the allocated job probes hardware, after npu_lock has
                 # acquired the cards and closed lock FDs in its child.
                 if python3 -I "$SCRIPT_DIR/device_usage.py" prepare "$STATE_DIR" "$task_id" "$sample_user" "$DEVICE"; then
-                    printf -v sample_cmd '%q ' python3 -I "$SCRIPT_DIR/device_usage.py" run \
-                        --output "$STATE_DIR/usage/tasks/$task_id.json" \
-                        --task-id "$task_id" --user "$SUBMIT_USER" --devices "$DEVICE" \
-                        --interval "${USAGE_SAMPLE_INTERVAL:-15}" --timeout "${USAGE_SAMPLE_TIMEOUT:-2}" \
-                        --grace "${USAGE_IDLE_GRACE:-0}" --threshold "${USAGE_IDLE_SECONDS:-60}" \
-                        --round-timeout "${USAGE_SAMPLE_ROUND_TIMEOUT:-6}" -- bash "$task_script"
+                    sampler=(python3 -I "$SCRIPT_DIR/device_usage.py" run
+                        --output "$STATE_DIR/usage/tasks/$task_id.json"
+                        --task-id "$task_id" --user "$SUBMIT_USER" --devices "$DEVICE"
+                        --interval "${USAGE_SAMPLE_INTERVAL:-15}" --timeout "${USAGE_SAMPLE_TIMEOUT:-2}"
+                        --grace "${USAGE_IDLE_GRACE:-0}" --threshold "${USAGE_IDLE_SECONDS:-60}"
+                        --round-timeout "${USAGE_SAMPLE_ROUND_TIMEOUT:-6}" --)
+                    printf -v sample_cmd '%q ' "${sampler[@]}" bash "$task_script"
                 else
                     log "warning: device telemetry preparation failed for $task_id"
                 fi ;;
         esac
-        if [[ "$launch_mode" == frequency ]]; then
+        if [[ "$launch_mode" == docker ]]; then
+            docker_command=(/bin/bash "$SCRIPT_DIR/npu_lock.sh" "$docker_devices" --timeout 0 --
+                "${sampler[@]}" "${docker_command[@]}")
+        elif [[ "$launch_mode" == frequency ]]; then
             # The privileged wrapper takes the lock before starting the sampler.
             exec_cmd="${sample_cmd:-$exec_cmd}"
         elif [[ -n "$sample_cmd" ]]; then
@@ -993,7 +1078,23 @@ run_task() {
     fi
 
     local start_iso; start_iso=$(date -Iseconds)
+    local docker_deadline=0 uptime
     case "$launch_mode" in
+        docker)
+            # Use one boot-relative deadline, including lock wait and Docker
+            # startup. The in-container guard survives loss of the host workers.
+            if (( effective_max_time )); then
+                if ! read -r uptime _ < /proc/uptime || [[ ! "$uptime" =~ ^[0-9]+\.[0-9]{2}$ ]]; then
+                    write_reject "$task_id" "error: cannot establish Docker deadline"
+                    return 1
+                fi
+                docker_deadline=$((10#${uptime/./} + 100 * effective_max_time))
+            fi
+            # No submitted variables or shell text enter the host Docker client.
+            setsid /usr/bin/env -i PATH=/usr/bin:/bin TASKQUEUE_INSIDE=1 \
+                TASKQUEUE_LOCK_STATE_DIR="$STATE_DIR" TASKQUEUE_TASK_ID="$task_id" TASK_DEVICE="$docker_devices" \
+                "${docker_command[@]}" "$docker_deadline" < "$stdin_src" > "$task_log" 2>&1 4>&- 5<&- &
+            ;;
         frequency)
             # The daemon's lock and HAL process receive only trusted settings.
             # Pass the workload separately on fd 3, leaving interactive stdin intact.
@@ -1068,6 +1169,11 @@ run_task() {
 
     wait $task_pid
     local exit_code=$?
+    # The container can reach its deadline just before our timer fires.
+    if (( docker_deadline && (exit_code == 124 || exit_code == 137) )) &&
+       read -r uptime _ < /proc/uptime && (( 10#${uptime/./} >= docker_deadline )); then
+        request_task_cancel "$task_id" device_timeout
+    fi
     # A handler can catch TERM, clean up and return zero. Do not report a
     # cancelled or timed-out run as a successful test. Preserve nonzero exits.
     if [[ "$exit_code" == 0 && -f "$KILL_DIR/$task_id" ]]; then
@@ -1086,6 +1192,15 @@ run_task() {
     # 这里是所有终止路径的必经之地 —— 正常结束、超时看门狗、--kill，最后都会走到
     # 上面的 wait 返回。session ∪ marker 的并集扫，能捞到自己 setsid 出去的后代。
     sweep_task "$task_id" "$task_pid" sweep
+
+    if [[ "$launch_mode" == docker ]]; then
+        rm -f -- "$env_file"
+        while [[ -f "$RUNNING_DIR/.docker-$task_id.env" ]]; do
+            recover_docker "$task_id" && break
+            log "Docker cleanup pending for $task_id, retaining allocation"
+            sleep 3
+        done
+    fi
 
     # 清理 FIFO 和 keeper
     if [[ -n "$fifo_keeper_pid" ]]; then
@@ -1285,6 +1400,10 @@ load_scheduler() {
     fi
 
     source "$caps_module" || return 1
+    valid_docker_cap "$DOCKER_MAX_TIME_HARD_CAP" || {
+        echo "error: DOCKER_MAX_TIME_HARD_CAP must be positive" >&2
+        return 1
+    }
     valid_runtime_seconds "$MAX_TIME_HARD_CAP" || {
         echo "error: invalid MAX_TIME_HARD_CAP" >&2
         return 1
@@ -1397,8 +1516,18 @@ log "scheduler loaded: mode=$SCHEDULER_MODE api=$SCHEDULER_MODULE_API_VERSION pr
 log "device groups: ${DEVICE_GROUPS:-<none>}"
 
 RUNNING=true
+dev_pid=""
+dev_retry=0
+stop_dev_service() {
+    if [[ -n "$dev_pid" ]]; then
+        kill -TERM "$dev_pid" 2>/dev/null || :
+        dev_pid=""
+    fi
+}
+
 cleanup() {
     RUNNING=false
+    stop_dev_service
     if [[ -n "${preflight_pid:-}" ]]; then kill -TERM "$preflight_pid" 2>/dev/null; fi
     log "stopping, killing running jobs"
     # Kill setsid'd task process groups (read TASK_PID from running files)。
@@ -1559,7 +1688,12 @@ reap_orphans() {
         # owner 为空 = 旧 daemon 写下的 running 文件，退回只看 leader 的旧判据。
         tpid=$(read_field TASK_PID "$rf")
         if [ -n "$tpid" ] && kill -0 "$tpid" 2>/dev/null; then
-            unset 'REAP_SEEN[$task_id]'            # leader 存活，任务仍合法占用设备
+            # The supervisor owns the timeout pipe. A surviving Docker client
+            # cannot enforce the allocation cap on its own.
+            if [[ -n "$owner" && -f "$RUNNING_DIR/.docker-$task_id.env" ]]; then
+                request_task_cancel "$task_id" supervisor_lost
+            fi
+            unset 'REAP_SEEN[$task_id]'
             continue
         fi
         REAP_SEEN[$task_id]=$(( ${REAP_SEEN[$task_id]:-0} + 1 ))
@@ -1731,6 +1865,7 @@ reload_between_ticks() {
         nonce=${request##*/.reload-$$-}
         nonce=${nonce%.pending.env}
         log "activating installed scheduler in place (pid=$$)"
+        stop_dev_service
         exec {dispatch_fd}<&-
         drop_heartbeat
         export PTO_INHERITED_LOGGER="$logger_pid"
@@ -1747,6 +1882,15 @@ if [[ -n "$reload_nonce" ]]; then
 fi
 while $RUNNING; do
     record_tick
+    # CPU-only development shells never enter running/ or consume a task slot.
+    if [[ -n "${DOCKER_IMAGES:-}" && -n "${DOCKER_WORKSPACE_ROOT:-}" ]] && (( SECONDS >= dev_retry )); then
+        dev_retry=$((SECONDS + 3))
+        if [[ -z "$dev_pid" ]] || ! kill -0 "$dev_pid" 2>/dev/null; then
+            /usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_dev.py" serve "$STATE_DIR" "$$" \
+                "$DOCKER_IMAGES" "$DOCKER_WORKSPACE_ROOT" </dev/null 4>&- 5<&- &
+            dev_pid=$!
+        fi
+    fi
     if (( SECONDS >= logger_retry )); then
         logger_retry=$((SECONDS + 5))
         if ! kill -0 "$logger_pid" 2>/dev/null; then

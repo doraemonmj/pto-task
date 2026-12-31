@@ -315,7 +315,7 @@ def admission_wait(j, paused, ranks, remaining, slots, preparing):
 
 def tick(
     store, *, budget, slots, mode, grace, cleanup_grace=None, paused=False,
-    submit_limits=None, lookahead=0, order=(),
+    submit_limits=None, lookahead=0, order=(), docker_only=False,
 ):
     jobs, unreadable = store.reconcile()
     policy = None
@@ -347,6 +347,10 @@ def tick(
     for j in sorted(active, key=lambda r: (priority.get(r["id"], fallback), r["start"], r["id"])):
         old = j["phase"]
         try:
+            # Preparation is itself a host command. Never launch it when the
+            # daemon requires managed containers, including from old clients.
+            if docker_only and old == "WAIT_MEMORY":
+                fail(store, j, "docker_required", 126)
             # initialize() verified the account against the original request owner.
             if policy:
                 base, users = policy

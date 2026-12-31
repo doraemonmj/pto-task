@@ -24,6 +24,19 @@ Only use it when the user explicitly requests a frequency. Check the allowed MHz
 values with `task-submit --list` and use the requested value only. Never carry a
 frequency over to unrelated jobs or retry a rejected request at a different clock.
 
+## Managed development containers
+
+On a host with managed Docker and a provisioned workspace, open
+`task-submit --dev IMAGE` for a CPU shell outside the queue. Work under
+`/workspace`. Submit the hardware command from there with
+`task-submit --device auto --run 'python test.py'`. The queue starts
+a separate container using that image and the same workspace. Keep the
+virtual environment in the workspace and use its interpreter explicitly.
+The job releases its cards after cleanup and the development shell stays open.
+Disconnecting the `--run` client cancels that job. Each host UID gets one
+independent development session with no idle deadline. For long-lived work,
+run the development client in `tmux` on the host and detach the terminal.
+
 ## Optional weight staging
 
 **Check for resident weights on the execution host before loading or copying.**

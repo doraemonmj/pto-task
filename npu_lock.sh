@@ -332,6 +332,21 @@ for dev in "${need_lock[@]}"; do
     fi
 
     stage_lock_event "$dev" acquired
+    # The CLI and its lock holder may have died before the engine removed
+    # their container. Only the daemon clears this durable reservation.
+    for marker in "$STATE_DIR"/running/.docker-*.env; do
+        [[ -f "$marker" ]] || continue
+        if ! IFS= read -r reserved < "$marker" ||
+           [[ "$reserved" != none && ! "$reserved" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then
+            [[ ! -f "$marker" ]] && continue
+            echo "[npu-lock] cannot verify Docker reservation" >&2
+            exit 125
+        fi
+        if [[ ",$reserved," == *",$dev,"* ]]; then
+            echo "[npu-lock] device $dev awaits Docker cleanup" >&2
+            exit 125
+        fi
+    done
     # A prior controller may have died while this job waited on flock.
     # Ordinary jobs cannot repair a late marker. Never start them on it.
     # The daemon launches the privileged controller with a clean environment.

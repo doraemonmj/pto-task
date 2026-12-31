@@ -39,6 +39,7 @@ queue_reserve_id() {
             "$pending/stage_$candidate"{,.env} \
             "$state/staging/"{active,history,children,jobs}"/$candidate" \
             "$state/"{pending,running}"/$candidate"{,.env} \
+            "$state/running/.docker-$candidate.env" \
             "$state/done/$candidate"{,.env} "$state/kill/"{,stage_,cancel_}"$candidate" \
             "$state/fifo/$candidate" "$state/usage/tasks/$candidate.json" \
             "$logs/$candidate."{log,sh} "$state/archive/${candidate:0:4}/$candidate"{,.log,.parent,.child}; do

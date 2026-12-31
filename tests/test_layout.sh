@@ -27,7 +27,8 @@ INSTALL_ROOT="$TOOLS_ROOT/pto-task"
 [[ -x "$INSTALL_ROOT/app/task-submit" ]]
 [[ -f "$INSTALL_ROOT/app/monitor.py" ]]
 [[ -f "$INSTALL_ROOT/app/queue_errors.py" ]]
-for module in task_identity daemon_log queue_wait queue_list task_staging staging_store staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do
+[[ -x "$INSTALL_ROOT/app/task_dev_client.py" ]]
+for module in task_identity task_docker task_dev daemon_log queue_wait queue_list task_staging staging_store staging_worker staging_preload staging_scheduler staging submit_limits aic_frequency priority_boost; do
     [[ -f "$INSTALL_ROOT/app/$module.py" ]]
 done
 grep -q '^MEMORY_BUDGET=auto ' "$INSTALL_ROOT/config/taskqueue.conf"
@@ -46,6 +47,8 @@ for client in task-submit pto-task; do
     "$BIN_DIR/$client" --help > "$TEST_ROOT/help"
     grep -Fq -- '--priority boost' "$TEST_ROOT/help"
     grep -Fq -- '--priority unboost' "$TEST_ROOT/help"
+    grep -Fq -- '--dev IMAGE' "$TEST_ROOT/help"
+    grep -Fq -- '--docker IMAGE' "$TEST_ROOT/help"
     grep -Fq 'task-submit --skill staging' "$TEST_ROOT/help"
     "$BIN_DIR/$client" --skill staging > "$TEST_ROOT/staging-skill"
     ! grep -Fq 'pto-filepin list' "$TEST_ROOT/help" || exit 1

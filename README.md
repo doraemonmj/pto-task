@@ -269,6 +269,56 @@ The controller restores all allocated clocks before releasing ACL contexts.
 If a restore is interrupted, the next task using that device must restore the
 default policy under its lock before starting, even when it omits `--freq`.
 
+### Develop without holding cards
+
+On a host configured for managed Docker, open a CPU-only shell from the host.
+Run the second command in that shell from a project under `/workspace`.
+
+```bash
+task-submit --dev my-image:v1
+task-submit --device auto --run 'python test.py'
+```
+
+The shell takes no device or queue slot. An explicit submission goes through
+the host queue as the original user. Only after allocation does the daemon
+start a separate container with the same image reference, project directory
+and requested devices. Logs and exit status return to the shell. A disconnected
+`--run` waiter cancels the job. Submit without `--run` for a detached job.
+Each host UID can have one development session. Different users can open
+the same image concurrently, with separate workspaces and containers.
+There is no idle or overall deadline for this CPU shell. Use a host-side
+`tmux` session to keep the client alive across SSH disconnects. An in-place
+scheduler upgrade preserves established sessions. Exiting the shell, losing
+the client or completely stopping the daemon ends the session. A restarted
+listener checks for abandoned containers and retries cleanup.
+
+Keep code, build outputs and virtual environments under `/workspace`. Both
+containers use that directory as `HOME`. For example, run `.venv/bin/python`
+explicitly in the job. Shell variables, processes and changes to the rest
+of the filesystem stay local to each container. Both run offline with the
+submitter's numeric UID and primary GID. The development image needs
+`/bin/bash` and `/usr/bin/python3`. The session client accepts ordinary device
+requests, `--max-time`, `--timeout`, `--env KEY=VALUE`, `--run`, `--no-device`,
+`--list`, `--devices` and per-job status, log, wait, why, cancel and kill commands.
+
+For a one-shot job from the host, use `task-submit --docker my-image:v1
+--device auto --run 'python test.py'`. Host submissions also support
+`-i --run` and `--env-file`. Explicit environment variables only. The
+`ASCEND_`, `DOCKER_`, `NPU_`, `TASK_` and `TASKQUEUE_` prefixes are reserved.
+Use `$TASK_DEVICE` for the physical assignment when needed. Container jobs
+do not append device arguments or support `--prepare`, `--freq` or `--ptoas`.
+
+The daemon uses local images, `runc` for CPU work and the `ascend` runtime
+for device jobs. It holds the reservation through container cleanup, including
+after a timeout or a daemon restart. An engine outage can delay reuse.
+An idle NPU command still holds the cards. Docker jobs default to 300 seconds.
+NPU jobs in Docker always obey the shortest positive job, user, server and
+Docker limit, even for `--max-time 0`. Timed jobs need GNU `/usr/bin/timeout`
+in the image and the host's boot clock via `/proc/uptime`. The container
+enforces the remaining time independently if the host workers disappear.
+The queue must still confirm removal before reassigning a card.
+See the [operator guide](GUIDE_ZH.md#开发容器按需用卡).
+
 ### Stage weights before requesting devices
 
 For jobs that must keep host weights alive across device queueing, use
@@ -300,6 +350,10 @@ credentials in it. The software does not store or print credentials.
 | `PREPARE_CLEANUP_GRACE` | `30` | Seconds for the CPU parent to exit after a successful device job and the last reader release. The device is already free. Memory stays reserved until cleanup finishes. Set a positive integer and reload with SIGHUP. Cancellation and failures keep their existing deadlines. |
 | `PTOAS_BASE` | `/usr/local/ptoas` | Default root containing installed PTOAS versions; submitter environment takes precedence |
 | `TASK_EXECUTION_MODE` | `HwHiAiUser` | Task identity: submitter with NPU group, or `root` |
+| `DOCKER_IMAGES` | empty | Exact comma-separated local image references. Empty disables managed Docker. |
+| `DOCKER_WORKSPACE_ROOT` | empty | Bind the submitter-owned `<root>/<username>` to `/workspace`. The root and its ancestors must be root-owned and protected from group and other writes. Required for `--dev`. |
+| `DOCKER_MAX_TIME_HARD_CAP` | 3600 | Positive seconds for NPU containers. Reload with SIGHUP for new tasks. |
+| `DOCKER_ONLY` | `false` | Require managed containers for all jobs, using the first image by default. Drain before switching. |
 | `AVAILABLE_DEVICES` | empty | Comma-separated automatic device pool; empty detects devices |
 
 `STATE_DIR` and `LOGS_DIR` are set by the installer to the unified deployment

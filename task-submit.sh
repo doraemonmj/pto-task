@@ -41,6 +41,8 @@ PTOAS_BASE="/usr/local/ptoas"
 # HCCS plane topology is host truth owned by the root-installed config. Drop any
 # inherited value so a submitter cannot present a fake partition to the checks.
 unset DEVICE_GROUPS PRIORITY_AGING_SECONDS MAX_TIME_HARD_CAP_BY_USER MEMORY_BUDGET TASK_RETENTION_DAYS USAGE_MONITOR_ENABLED
+unset DOCKER_IMAGES DOCKER_WORKSPACE_ROOT DOCKER_ONLY DOCKER_MAX_TIME_HARD_CAP
+DOCKER_MAX_TIME_HARD_CAP=3600
 unset MAX_STAGING_CONCURRENT MAX_CONCURRENT MAX_CONCURRENT_8_CARD_TASKS AUTO_CLEAN_ENABLED MAX_TIME_HARD_CAP
 MEMORY_BUDGET=auto
 if [ -f "$CONF_FILE" ]; then
@@ -129,6 +131,7 @@ is_staged() {
 }
 LOCK_DEVICE=""
 FREQ_MHZ=""
+DOCKER_IMAGE=""
 DEVICE_NUM=""
 RUN_MODE=false
 CLEAN_DAYS=${TASK_RETENTION_DAYS-7}
@@ -301,6 +304,12 @@ task-submit — 昇腾共享机的任务队列：统一排队、按需占卡
 选项:
   --no-device     不分配 NPU 卡（默认行为，写出来更明确）。与 --device-num 同用会报错；
                   也别和 --device 混写（后写的生效）
+  --dev IMAGE     进入无卡开发容器，不占任务并发。容器内用 task-submit --device auto --run '命令' 排卡
+                  每个 UID 一个会话，无空闲时限。可在宿主机用 tmux 保持会话
+                  在 /workspace 下共享代码和依赖，--run 断连会取消计算任务
+  --docker IMAGE  由队列启动管理员允许的本地镜像，容器内执行单行命令（支持 -i --run）
+                  仅传递显式 --env 和 --env-file。按需读取 $TASK_DEVICE，不自动追加参数
+                  用卡容器从拿锁到回收期间独占设备，--max-time 0 仍受容器硬上限限制
   --prepare CMD   先在主机准备数据，通知就绪后再排设备；需要 --memory 和设备请求
   --memory SIZE   本次主机内存峰值预约，例如 80GiB；父子任务默认启用，MEMORY_BUDGET=0 可关闭
   --memory-timeout N  等预加载顺序、内存配额及准备名额的总上限，默认 600 秒；0 不限
@@ -374,9 +383,24 @@ if [[ -n "${TASKQUEUE_INSIDE:-}" ]]; then
     exit 1
 fi
 
+if [[ "${1:-}" == --dev ]]; then
+    if [[ $# != 2 || -z "$2" || "$2" == -* || -z "${DOCKER_WORKSPACE_ROOT:-}" || -z "${DOCKER_IMAGES:-}" ]]; then
+        echo "用法: task-submit --dev IMAGE（需管理员配置 DOCKER_IMAGES 和 DOCKER_WORKSPACE_ROOT）" >&2
+        exit 1
+    fi
+    exec /usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_dev.py" connect "$STATE_DIR" "$CONF_FILE" "$2"
+fi
+
 # 解析前置选项
 while [[ "${1:-}" == --* || "${1:-}" == "-i" ]]; do
     case "$1" in
+        --docker)
+            if [[ -n "$DOCKER_IMAGE" || -z "${2:-}" || "$2" == -* ]]; then
+                echo "错误: --docker 只接受一个本地镜像名" >&2
+                exit 1
+            fi
+            DOCKER_IMAGE=$2
+            shift 2 ;;
         --prepare|--memory|--memory-timeout|--prepare-timeout)
             [[ -n "${2:-}" && "$2" != --* ]] || { echo "缺少 $1 参数" >&2; exit 1; }
             STAGE_REQUEST=true
@@ -1394,6 +1418,18 @@ validate_device_group_affinity() {
 }
 
 normalize_device_request
+if [[ "${DOCKER_ONLY:-false}" == true && -z "$DOCKER_IMAGE" && -n "${1:-}" && "$1" != --* ]]; then
+    DOCKER_IMAGE=${DOCKER_IMAGES%%,*}
+    [[ -n "$DOCKER_IMAGE" ]] || { echo "错误: DOCKER_ONLY 缺少默认镜像" >&2; exit 1; }
+fi
+if [[ -n "$DOCKER_IMAGE" ]]; then
+    if [[ "$STAGE_REQUEST" == true || -n "$FREQ_MHZ" || -n "$PTOAS_VERSION" ||
+          $# != 1 || -z "$1" || "$1" == --* ]]; then
+        echo "错误: --docker 需要一条命令，不能与分阶段提交、--freq 或 --ptoas 同用" >&2
+        exit 1
+    fi
+    /usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_docker.py" check "$DOCKER_IMAGE" "${DOCKER_IMAGES:-}" || exit 1
+fi
 if [[ "$STAGE_REQUEST" == true ]]; then
     if [[ "$NO_DEVICE_REQUEST" == true || -z "$STAGE_PREPARE" || -z "$STAGE_MEMORY" || -z "$LOCK_DEVICE" ||
           "$LOCK_DEVICE" == none || -z "${1:-}" || "$1" == --* || $# != 1 ||
@@ -1539,7 +1575,7 @@ init_ci_client() {
     CI_CLIENT_PID=""
     CI_CLIENT_START_TICKS=""
     CI_CLIENT_BOOT_ID=""
-    [[ "${GITHUB_ACTIONS:-}" == true && "$RUN_MODE" == true ]] || return 0
+    [[ ( "${GITHUB_ACTIONS:-}" == true || "${TASKQUEUE_DEV_PARENT:-}" =~ ^[1-9][0-9]*$ ) && "$RUN_MODE" == true ]] || return 0
     local proc_stat
     local -a proc_fields
     CI_CLIENT_PID=$BASHPID
@@ -1648,6 +1684,11 @@ submit_task() {
     task_id=$(queue_reserve_id "$STATE_DIR" "$LOGS_DIR") || exit 1
     local queue_id="$task_id"
     [[ "$STAGE_REQUEST" == true ]] && queue_id="stage_$task_id"
+    # On a mixed-version installation an older daemon must never run the
+    # container command on the host. Only the Docker helper decodes it.
+    if [[ -n "$DOCKER_IMAGE" ]]; then
+        cmd="exit 126 # --docker $DOCKER_IMAGE $cmd"
+    fi
     local task_file="$PENDING_DIR/$queue_id"
     local task_file_tmp="$PENDING_DIR/.${task_id}.task.tmp"
     local env_snapshot="$PENDING_DIR/.${task_id}.env.tmp"
@@ -1683,6 +1724,10 @@ EOF
     if [[ $? -ne 0 ]]; then
         submit_write_failed "无法写入任务文件" "$task_file_tmp"
     fi
+    if [[ -n "$DOCKER_IMAGE" ]]; then
+        printf 'DOCKER_IMAGE=%s\n' "$DOCKER_IMAGE" >> "$task_file_tmp" ||
+            submit_write_failed "无法写入容器信息" "$task_file_tmp"
+    fi
     if [[ "$STAGE_REQUEST" == true ]]; then
         local submitted boot
         read -r submitted _ < /proc/uptime
@@ -1695,6 +1740,10 @@ EOF
         printf 'CI_CLIENT_BOUND=1\nCI_CLIENT_PID=%s\nCI_CLIENT_START_TICKS=%s\nCI_CLIENT_BOOT_ID=%s\n' \
             "$CI_CLIENT_PID" "$CI_CLIENT_START_TICKS" "$CI_CLIENT_BOOT_ID" >> "$task_file_tmp" ||
             submit_write_failed "无法写入 CI 客户端信息" "$task_file_tmp"
+        if [[ "${TASKQUEUE_DEV_PARENT:-}" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'CI_CLIENT_PARENT_PID=%s\n' "$TASKQUEUE_DEV_PARENT" >> "$task_file_tmp" ||
+                submit_write_failed "无法写入开发会话信息" "$task_file_tmp"
+        fi
     fi
     # 任务元数据需要被所有队列用户读取（例如 task-submit --list），不能继承
     # 提交用户可能设置的严格 umask。
@@ -1708,6 +1757,7 @@ EOF
         set -o noclobber
         # Only clean up a snapshot this submission actually created.
         exec > "$env_snapshot" || exit 1
+        [[ -z "$DOCKER_IMAGE" ]] || exit 0
         env -0 | while IFS= read -r -d '' line; do
             local key="${line%%=*}"
             case "$key" in
@@ -1724,7 +1774,7 @@ EOF
     # 来源1: TASKQUEUE_ENV_VARS_FILE（每行一个变量名）。不默认读取用户
     # home 下的文件，避免运行依赖于某个账户的 HOME 布局。
     local env_vars_file="${TASKQUEUE_ENV_VARS_FILE:-}"
-    if [[ -f "$env_vars_file" ]]; then
+    if [[ -z "$DOCKER_IMAGE" && -f "$env_vars_file" ]]; then
         while IFS= read -r varname || [[ -n "$varname" ]]; do
             varname=${varname%$'\r'}
             [[ -z "$varname" || "$varname" == \#* ]] && continue
@@ -1772,6 +1822,9 @@ EOF
         done < "$envfile"
     done
 
+    if [[ -n "$DOCKER_IMAGE" ]]; then
+        /usr/bin/python3 -I -B -S "$SCRIPT_DIR/task_docker.py" check-env "$env_snapshot" || exit 1
+    fi
     # 先发布私有环境快照，最后原子发布任务文件，daemon 只会看到完整任务，
     # 不会在环境快照尚未写完时提前接管。
     if [[ -e "$SUBMIT_LIMITS_FILE" || -L "$SUBMIT_LIMITS_FILE" ]]; then
@@ -2659,6 +2712,20 @@ show_queue_config() {
     config_row 任务并发 "最大并发：${MAX_CONCURRENT:-1}" "8 卡并发：$cap"
     show_runtime_limits
     show_submission_limits
+    if [[ -n "${DOCKER_IMAGES:-}" ]]; then
+        if [[ "${DOCKER_ONLY:-false}" == true ]]; then
+            config_row Docker "仅容器执行，默认镜像 ${DOCKER_IMAGES%%,*}"
+        fi
+        config_row Docker "允许的镜像 $DOCKER_IMAGES"
+        if [[ -n "${DOCKER_WORKSPACE_ROOT:-}" ]]; then
+            config_row "" "开发容器：task-submit --dev IMAGE（无卡，不占任务并发）"
+        fi
+        if valid_docker_cap "$DOCKER_MAX_TIME_HARD_CAP"; then
+            config_row "" "用卡容器上限：$(format_runtime_cap "$DOCKER_MAX_TIME_HARD_CAP")，同时遵守更短的时限"
+        else
+            config_row "" "用卡容器上限配置异常"
+        fi
+    fi
     if [[ -e "$FREQ_POLICY" || -L "$FREQ_POLICY" ]]; then
         local frequencies
         frequencies=$(command -p python3 -I -B -S "$SCRIPT_DIR/aic_frequency.py" show "$FREQ_POLICY" 2>/dev/null) || frequencies=配置异常
@@ -2866,7 +2933,9 @@ case "${1:-}" in
         task_id=$(submit_task "$1") || exit $?
         show_eight_card_policy_notice "$(build_device_request)"
         if [[ "$RUN_MODE" == "true" ]]; then
-            if [[ -n "$CI_CLIENT_PID" ]]; then
+            if [[ -n "$CI_CLIENT_PID" && -n "${TASKQUEUE_DEV_PARENT:-}" ]]; then
+                echo "任务已提交: $task_id (开发容器等待客户端退出后自动取消)" >&2
+            elif [[ -n "$CI_CLIENT_PID" ]]; then
                 echo "${C_DIM}任务已提交: $task_id (CI 等待客户端退出后自动取消)${C_RESET}" >&2
             else
                 echo "${C_DIM}任务已提交: $task_id (断开后可用 task-submit --wait $task_id 重连)${C_RESET}" >&2

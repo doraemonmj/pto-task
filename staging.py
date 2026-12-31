@@ -249,6 +249,7 @@ def main():
     parser.add_argument("--mode")
     parser.add_argument("--no-accounting", action="store_true")
     parser.add_argument("--paused", action="store_true")
+    parser.add_argument("--docker-only", action="store_true")
     parser.add_argument("--timeout", type=int, default=0)
     args = parser.parse_args()
     store = StageStore(args.state, args.logs)
@@ -273,6 +274,7 @@ def main():
             lookahead=args.lookahead,
             order=sys.stdin if args.lookahead or args.emergency_order else (),
             paused=args.paused,
+            docker_only=args.docker_only,
             submit_limits=args.submit_limits,
         )
     elif args.op == "size":
